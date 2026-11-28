@@ -18,7 +18,7 @@ jobs:
           python - <<'PY'
           from pathlib import Path
           skills = list(Path('skills').glob('*/SKILL.md'))
-          assert len(skills) == 8, f'Expected 8 skills, found {len(skills)}'
+          assert len(skills) == 11, f'Expected 11 skills, found {len(skills)}'
           for skill in skills:
               content = skill.read_text()
               assert content.startswith('---\n'), skill

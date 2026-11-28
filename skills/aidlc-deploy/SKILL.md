@@ -1,5 +1,5 @@
 ---
-name: aidlc-release
+name: aidlc-deploy
 description: Prepare and execute a software rollout with release approval, health checks, and rollback planning where applicable.
 ---
 

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Install the AIDLC skills into another repository without overwriting files."""
+"""Install or safely upgrade AIDLC skills in a repository."""
 
 import argparse
+import hashlib
+import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -15,9 +18,67 @@ INSTRUCTIONS = {
     "copilot": (ROOT / "templates/copilot-instructions.md", Path(".github/copilot-instructions.md")),
     "claude": (ROOT / "templates/CLAUDE.md", Path("CLAUDE.md")),
 }
+MARKER = ".aidlc-managed.json"
+START = "<!-- AIDLC:START -->"
+END = "<!-- AIDLC:END -->"
 
 
-def install(target: Path, agents: list[str], include_instructions: bool) -> int:
+def hashes(folder: Path) -> dict[str, str]:
+    return {
+        str(path.relative_to(folder)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(folder.rglob("*"))
+        if path.is_file() and path.name != MARKER
+        and "__pycache__" not in path.parts and path.suffix != ".pyc"
+    }
+
+
+def is_unmodified_managed_skill(folder: Path) -> bool:
+    marker = folder / MARKER
+    try:
+        return json.loads(marker.read_text(encoding="utf-8"))["files"] == hashes(folder)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def write_skill(source: Path, destination: Path, upgrade: bool) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".aidlc-stage-") as stage_dir:
+        staged = Path(stage_dir) / source.name
+        shutil.copytree(source, staged, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        (staged / MARKER).write_text(json.dumps({"files": hashes(staged)}, indent=2) + "\n")
+        if upgrade:
+            backup = Path(stage_dir) / "previous"
+            destination.rename(backup)
+            try:
+                staged.rename(destination)
+            except OSError:
+                backup.rename(destination)
+                raise
+        else:
+            staged.rename(destination)
+
+
+def instruction_text(source: Path, destination: Path, upgrade: bool) -> str:
+    block = f"{START}\n{source.read_text(encoding='utf-8').strip()}\n{END}\n"
+    if not destination.exists():
+        return block
+    current = destination.read_text(encoding="utf-8")
+    starts, ends = current.count(START), current.count(END)
+    if starts == ends == 0:
+        return current.rstrip("\n") + "\n\n" + block
+    if starts != 1 or ends != 1 or current.index(END) < current.index(START):
+        raise ValueError(f"Malformed AIDLC markers in {destination}")
+    if not upgrade:
+        raise ValueError(f"AIDLC instructions already installed: {destination}; use --upgrade")
+    before, remainder = current.split(START, 1)
+    _, after = remainder.split(END, 1)
+    return before + block.rstrip("\n") + after
+
+
+def install(
+    target: Path, agents: list[str], include_instructions: bool,
+    upgrade: bool = False, dry_run: bool = False,
+) -> int:
     if not target.is_dir():
         print(f"Target is not a directory: {target}", file=sys.stderr)
         return 2
@@ -25,37 +86,50 @@ def install(target: Path, agents: list[str], include_instructions: bool) -> int:
     conflicts = []
     for agent in agents:
         for skill in sorted(SKILLS.iterdir()):
-            if skill.is_dir():
-                destination = target / DESTINATIONS[agent] / skill.name
-                (conflicts if destination.exists() else actions).append((skill, destination))
+            if not skill.is_dir():
+                continue
+            destination = target / DESTINATIONS[agent] / skill.name
+            if destination.exists() and not (upgrade and is_unmodified_managed_skill(destination)):
+                conflicts.append(destination)
+            else:
+                actions.append(("skill", skill, destination, None))
         if include_instructions:
             source, relative = INSTRUCTIONS[agent]
             destination = target / relative
-            (conflicts if destination.exists() else actions).append((source, destination))
+            try:
+                content = instruction_text(source, destination, upgrade)
+                actions.append(("instructions", source, destination, content))
+            except (OSError, ValueError) as error:
+                conflicts.append(str(error))
     if conflicts:
-        print("Existing destinations; nothing installed:", file=sys.stderr)
-        for _, destination in conflicts:
-            print(f"  {destination}", file=sys.stderr)
-        print("Merge those files manually or omit --instructions.", file=sys.stderr)
+        print("Conflicts; nothing installed:", file=sys.stderr)
+        for conflict in conflicts:
+            print(f"  {conflict}", file=sys.stderr)
+        print("Locally edited skills require manual merge; --upgrade only replaces unmodified AIDLC skills.", file=sys.stderr)
         return 1
-    for source, destination in actions:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if source.is_dir():
-            shutil.copytree(source, destination)
+    for kind, source, destination, content in actions:
+        verb = "Update" if destination.exists() else "Add"
+        print(f"{verb}: {destination}")
+        if dry_run:
+            continue
+        if kind == "skill":
+            write_skill(source, destination, destination.exists())
         else:
-            shutil.copy2(source, destination)
-        print(destination)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(content, encoding="utf-8")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", type=Path, required=True, help="Existing destination repository")
-    parser.add_argument("--agent", choices=[*DESTINATIONS, "all"], default="all")
-    parser.add_argument("--instructions", action="store_true", help="Also copy repository instruction file(s); refuses to overwrite")
+    parser.add_argument("--agent", choices=[*DESTINATIONS, "all"], required=True)
+    parser.add_argument("--instructions", action="store_true", help="Add/update a marked block in repository instructions")
+    parser.add_argument("--upgrade", action="store_true", help="Replace unmodified AIDLC skills and marked instructions")
+    parser.add_argument("--dry-run", action="store_true", help="Show changes without writing")
     args = parser.parse_args()
     agents = list(DESTINATIONS) if args.agent == "all" else [args.agent]
-    return install(args.target.resolve(), agents, args.instructions)
+    return install(args.target.resolve(), agents, args.instructions, args.upgrade, args.dry_run)
 
 
 if __name__ == "__main__":
