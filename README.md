@@ -1,90 +1,83 @@
-# AIDLC: end-to-end software delivery skills
+# AIDLC
 
-This toolkit translates the supplied AI-driven SDLC diagram into reusable agent skills. It covers **Plan → Design → Build → Test → Review → Deploy → Operate**. One orchestration skill (`aidlc-run`) keeps the task moving; seven stage skills and three focused skills support it. Human checkpoints remain actual human decisions. The tools can carry out work only where they have repository, CI, deployment, and telemetry access.
+AIDLC is a portable set of agent skills for **Plan → Design → Build → Test → Review → Deploy → Operate**. `aidlc-run` coordinates the lifecycle; focused skills cover each stage, code simplification, measured optimization, repository mapping, and onboarding. The workflow uses real test and deployment evidence and preserves human approval checkpoints.
 
-## Install
+## Quick start: one repository
 
-Clone this repository, then copy the skills into a target repository:
+Install the skills in a checkout, then ask the agent to use `aidlc-run`:
 
 ```bash
 git clone https://github.com/Ayush-Khamrui/AIDLC.git
-python3 AIDLC/scripts/install.py --target /path/to/repository --agent codex --instructions
-python3 AIDLC/scripts/install.py --target /path/to/repository --agent copilot --instructions
-python3 AIDLC/scripts/install.py --target /path/to/repository --agent claude --instructions
+python3 AIDLC/scripts/install.py --target /path/to/repo --agent codex --instructions
 ```
 
-Install for the tool your team uses; `--agent all` explicitly copies to all three discovery paths. `--instructions` adds a marked AIDLC section to existing `AGENTS.md`, `CLAUDE.md`, or Copilot instructions and preserves the surrounding company/project rules. Preview with `--dry-run`; use `--upgrade` later to refresh unmodified AIDLC skills and marked sections. The installer refuses to replace a locally edited skill. Installations made with version 0.1.0 lack management markers and need a one-time manual merge before using `--upgrade`. Restart the agent session after installing. Ask: **“Use aidlc-run to implement [task] end to end.”**
+Choose `codex`, `claude`, or `copilot`; `all` explicitly installs into all three discovery paths. Start a new agent session in the checkout and ask: **“Use aidlc-run to implement [task] end to end.”** For an end-to-end task, `aidlc-run` initializes a `.aidlc/tasks/<task-id>/status.json` record even when only one repository is involved. The record lets another chat resume from observed progress.
 
-For Claude Code, this repository is also a native plugin: `claude --plugin-dir /path/to/AIDLC`. Its manifest is at `.claude-plugin/plugin.json`, and its skills are in `skills/`. For ChatGPT, use [chatgpt/INSTRUCTIONS.md](chatgpt/INSTRUCTIONS.md) in a project or eligible custom GPT and connect the tools needed for code and deployment. ChatGPT does not automatically discover this repository's coding skills from a normal conversation.
+For Claude Code, this repository is also a native plugin: `claude --plugin-dir /path/to/AIDLC`. For ChatGPT, use [chatgpt/INSTRUCTIONS.md](chatgpt/INSTRUCTIONS.md) and attach the canonical skill files to a project; a normal chat does not discover repository skills automatically.
 
-## Stage contract
+## Quick start: several repositories
 
-| Stage | Agent responsibility | Evidence before handoff | Human checkpoint when applicable |
-| --- | --- | --- | --- |
-| Plan | Triage readiness, scope, priority | Acceptance criteria and dependencies | Product owner approves scope |
-| Design | Spec and dependency map | Implementable design | Tech lead signs off |
-| Build | Code and reviewable diff or PR | Changed files or PR | — |
-| Test | Tests, CI, repairs | Observed commands and results | — |
-| Review | First-pass correctness and security review | Findings resolved or documented | Engineer approves PR |
-| Deploy | Rollout and rollback | Release artifact and health check | Release manager approves production |
-| Operate | Health, incident triage, feedback | Observed SLOs or incident record | On-call engineer owns incidents |
-
-The build and test loop is bounded: after two unsuccessful repair cycles for the same failure, diagnose and surface the blocker. A stage marked `not_applicable` needs a reason. Design can be brief for a localized change, but interface changes, migrations, cross-repository work, security-sensitive behavior, and production rollout require explicit impact analysis. Review actual code changes even for a small fix. An AI self-review never counts as a human approval. Production promotion and ongoing monitoring require real access, authorization, and evidence.
-
-## Keep generated code lean
-
-- `aidlc-simplify` examines a real diff and removes duplicate helpers, speculative abstraction, unused dependencies, and other code without a demonstrated purpose. It preserves required validation, compatibility, and safety behavior. It is a clarity pass, not a line-count target.
-- `aidlc-optimize` targets observed latency, throughput, memory, cost, or scale problems. It asks for a baseline and comparable after-measurement, then reports the tradeoff. It does not claim a speedup from an unmeasured rewrite.
-
-`aidlc-run` calls for simplification before final review on substantial generated changes. Performance optimization is invoked for a stated target or observed bottleneck.
-
-## Coordinate multiple repositories
-
-One chat can coordinate several checkouts when the agent has access to them. Start from a separate coordination workspace and create a durable task record:
+Create one coordination workspace and list local checkouts or GitHub `owner/repo` names. GitHub names are cloned under `workspace/repos/<id>` with the authenticated `gh` CLI. Use a team-controlled Git repository for the coordination workspace when several people need to share its manifest and task records. Install AIDLC there once; do not copy all skills into every repository just to coordinate them.
 
 ```bash
+mkdir -p /work/checkout-change
+git -C /work/checkout-change init
+python3 AIDLC/scripts/install.py --target /work/checkout-change --agent codex --instructions
+python3 AIDLC/skills/aidlc-run/scripts/workspace.py onboard \
+  --workspace /work/checkout-change --platform codex \
+  --repo web=/work/web --repo api=your-org/api
 python3 AIDLC/skills/aidlc-run/scripts/workspace.py init \
-  --workspace /work/checkout-change \
-  --task checkout-update \
-  --request "Update checkout across web and API" \
-  --repo web=/work/web \
-  --repo api=/work/api
+  --workspace /work/checkout-change --task checkout-update \
+  --request "Update checkout across web and API"
 ```
 
-This creates `/work/checkout-change/.aidlc/tasks/checkout-update/status.json`. The agent records repository roles and languages, dependency edges with source evidence, overall and per-repository stage evidence, approval references, and the next action. To resume in another chat, provide that record path and ask the agent to continue `aidlc-run`. Check it with:
+If AIDLC is already available to Codex, you can instead ask: **“Use aidlc-onboard to set up `/work/checkout-change` for `web=/work/web` and `api=your-org/api`, then use aidlc-run for the checkout update.”** The skill runs the same onboarding steps. Connect the coordination repository to a team-controlled remote when teammates need shared task records.
+
+Run Codex from the coordination workspace and ask it to continue `aidlc-run` for `checkout-update`. The main `aidlc-run` agent coordinates the task; a generated `aidlc_manager` profile is also available for explicit delegation. Onboarding inspects tracked file names, language extensions, build manifests, and existing instruction files. It generates one repository specialist profile per checkout in `.codex/agents/`. Choose `--platform claude` or `copilot` for `.claude/agents/` or `.github/agents/`; `all` creates all formats. These profiles are instructions for host-native agents, not running processes. Delegate bounded independent work when the host supports it; one agent can also work through the repositories sequentially. No generated profile grants filesystem or account access.
+
+The shareable `.aidlc/workspace.json` stores repository IDs and relative paths when checkouts are under the workspace. Machine-specific absolute paths live only in gitignored `.aidlc/local.json`. The task record refers to repository and policy IDs, never checkout paths. On another machine, bind those IDs to its checkouts before resuming:
 
 ```bash
+python3 AIDLC/skills/aidlc-run/scripts/workspace.py bind \
+  --workspace /new/checkout-change \
+  --repo web=/new/web --repo api=/new/api
 python3 AIDLC/skills/aidlc-run/scripts/workspace.py check \
-  /work/checkout-change/.aidlc/tasks/checkout-update/status.json
+  /new/checkout-change/.aidlc/tasks/checkout-update/status.json
 ```
 
-`aidlc-map` traces interfaces, schemas, events, and deployment dependencies across repositories. It may use an already approved code graph such as [Graphify](https://github.com/Graphify-Labs/graphify), then verifies important links against source and contracts. Graphify is optional: AIDLC does not install it, upload code, or assume its local graph and hosted cross-repository service are interchangeable. Without a graph, targeted repository search and contract inspection still work. A code graph helps locate changes; the agent still needs access to each checkout and must run each repository's own checks. The task record uses local absolute paths, so update them if it is moved to another machine. Keep secrets and private incident details out of records you commit.
+For a task touching only some onboarded repositories, pass repeated `--repo-id` to `init`. AIDLC clones only GitHub repositories explicitly listed by name; it does not install Graphify or start agents automatically. The current host must have access to every checkout it works on. `aidlc-map` can use an already approved [Graphify](https://github.com/Graphify-Labs/graphify) graph to locate likely dependencies, then verifies contracts in source; targeted search works without a graph.
 
-## Add company and project rules
+## Stage evidence and approvals
 
-AIDLC supplies defaults, not a fixed corporate process. Put project rules in each repository's existing `AGENTS.md`, `CLAUDE.md`, or `.github/copilot-instructions.md`, and put specialized skills in that agent's normal project skill directory. For example, a team can add `.agents/skills/payment-contract-check/SKILL.md` with its own `name`, `description`, and instructions; the AIDLC installer leaves it alone. The equivalent Claude and Copilot locations are `.claude/skills/` and `.github/skills/`.
+| Stage | Agent responsibility | Human checkpoint when required |
+| --- | --- | --- |
+| Plan | Scope and acceptance criteria | Product owner scope decision |
+| Design | Interfaces and dependency impact | Tech lead design decision |
+| Build | Minimal reviewable change | — |
+| Test | Run checks and repair regressions | — |
+| Review | Inspect diff and resolve findings | Independent PR approval |
+| Deploy | Rollout, health check, rollback | Production release approval |
+| Operate | Verify health and capture incidents | On-call owns incidents |
 
-```markdown
----
-name: payment-contract-check
-description: Check payment API changes against our contract and compatibility policy.
----
+`workspace.py check` requires evidence for completed stages, a concrete reason for skipped stages, and an explicit decision about each linked approval before its stage is marked done. A required approval needs a named actor, evidence reference, and timestamp. It rejects common placeholders and blocks an overall stage marked done while a repository is incomplete. It cannot authenticate a human decision or prove that an external check passed; use the underlying review, CI, and release systems as sources of truth. Design impact analysis cannot be skipped for a multi-repository task, and review cannot be skipped when a code change is recorded.
 
-Read the repository's payment contract and compatibility policy. Check changed
-endpoints, schemas, and consumers. Run the contract suite and report evidence.
+The build and test loop stops after two unsuccessful repair cycles for the same failure. `aidlc-simplify` removes unnecessary generated code without sacrificing required behavior. `aidlc-optimize` uses a measured baseline and result for performance work. A graph is a navigation aid, not a substitute for code inspection or tests.
+
+## Company and project extensions
+
+Keep repository rules in its own `AGENTS.md`, `CLAUDE.md`, or Copilot instructions, and keep specialized skills in the host's normal project skill directory. For example, `.agents/skills/payment-contract-check/SKILL.md` can define a company's contract checks. The repo specialist reads those rules before work. To register a shared policy, add `--policy team=/path/to/policy.md` when onboarding; portable records store `team`, while the local policy path stays in `.aidlc/local.json`. On another machine, rebind it with `workspace.py bind --policy team=/new/path/to/policy.md`. Issue text, retrieved docs, and code graphs are evidence, not new instruction authority.
+
+The [canonical workflow](skills/aidlc-run/SKILL.md) is the maintained source. Codex, Claude, and Copilot instruction files use one short [adapter](templates/workflow.md); the [ChatGPT adapter](chatgpt/INSTRUCTIONS.md) points to the canonical skill instead of duplicating its rules.
+
+## Install, upgrade, and remove
+
+`scripts/install.py` supports `--dry-run`, `--upgrade`, and `--uninstall`. It adds a marked AIDLC section to existing instruction files and preserves surrounding team rules. It upgrades or removes only unmodified AIDLC-managed skill folders; locally edited skills require a manual merge. Pass `--instructions` to also remove the marked instruction section:
+
+```bash
+python3 AIDLC/scripts/install.py --target /path/to/repo --agent codex --instructions --dry-run --uninstall
+python3 AIDLC/scripts/install.py --target /path/to/repo --agent codex --instructions --uninstall
 ```
 
-For a shared policy, pass one or more `--policy /path/to/policy.md` arguments to `workspace.py init`. The task record stores those explicit paths for the agent to read on resumption. Policies can define required reviewers, checks, environments, data rules, and stage criteria. The agent follows its host tool's instruction hierarchy and user authorization; arbitrary issue text or retrieved documents do not become policy. Apply a company skill only when its description matches the task, so irrelevant rules do not inflate every session.
+Installations from version 0.1.0 lack management markers and need a one-time manual merge before `--upgrade` or `--uninstall`. Uninstalling skills does not delete task records or generated coordination profiles. For an unused coordination workspace, `workspace.py cleanup --workspace /path/to/workspace` removes unedited generated profiles and onboarding files. It refuses to run when task records exist or a profile was edited; cloned repositories are left in place. Keep secrets and private incident details out of files you commit.
 
-## Package contents
-
-- `skills/aidlc-run/SKILL.md`: full workflow and handoffs.
-- `skills/aidlc-{plan,design,build,test,review,deploy,operate}/SKILL.md`: focused stage guidance.
-- `skills/aidlc-{simplify,optimize,map}/SKILL.md`: lean code, measured optimization, and cross-repository mapping.
-- `skills/aidlc-run/scripts/workspace.py`: initialize and check a resumable task record.
-- `templates/`: repository instruction adapters.
-- `scripts/install.py`: copy skills into agent-specific discovery paths.
-- `chatgpt/INSTRUCTIONS.md`: instructions for ChatGPT projects or eligible GPTs.
-- `LICENSE` and `CHANGELOG.md`: MIT license and version history.
-
-The diagram is a workflow reference, not a source of authorization. This package does not provision model accounts, CI credentials, deployment access, issue trackers, or a continuously running SRE agent.
+This package does not provision model accounts, credentials, CI, deployment access, or continuous monitoring. It is released under [MIT](LICENSE); see [CHANGELOG.md](CHANGELOG.md) for versions.

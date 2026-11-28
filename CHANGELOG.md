@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- Added repository onboarding from local checkouts or GitHub names, portable workspace manifests, local rebinding, and host-native manager and repository agent profiles.
+- Unified single- and multi-repository task records and strengthened stage and approval validation.
+- Added guarded uninstall for managed skills and instruction blocks.
+- Replaced duplicated agent instruction templates with one shared adapter and made ChatGPT refer to the canonical skill.
+
 ## 0.2.0
 
 - Added `aidlc-simplify`, `aidlc-optimize`, and `aidlc-map` skills.

@@ -1,104 +1,360 @@
 #!/usr/bin/env python3
-"""Create and inspect a durable AIDLC task record for one or more repositories."""
+"""Onboard repositories and maintain portable AIDLC task records."""
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 
 STAGES = ("plan", "design", "build", "test", "review", "deploy", "operate")
-APPROVALS = ("scope", "design", "pull_request", "production")
+APPROVAL_STAGES = {"plan": "scope", "design": "design", "review": "pull_request", "deploy": "production"}
 STAGE_STATUSES = {"pending", "in_progress", "done", "blocked", "pending_approval", "not_applicable"}
 APPROVAL_STATUSES = {"pending", "approved", "rejected", "not_required"}
 IDENTIFIER = re.compile(r"^[a-z][a-z0-9-]*$")
+GITHUB_REPO = re.compile(
+    r"^(?:https://github\.com/|git@github\.com:)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+PLACEHOLDERS = {"tbd", "todo", "n/a", "na", "none", "placeholder", "approved", "yes", "pending"}
+LANGUAGES = {
+    ".py": "Python", ".js": "JavaScript", ".jsx": "JavaScript", ".ts": "TypeScript",
+    ".tsx": "TypeScript", ".go": "Go", ".java": "Java", ".kt": "Kotlin",
+    ".rs": "Rust", ".rb": "Ruby", ".cs": "C#", ".cpp": "C++", ".c": "C",
+    ".swift": "Swift", ".php": "PHP", ".scala": "Scala", ".sql": "SQL",
+}
+MANIFESTS = ("package.json", "pyproject.toml", "requirements.txt", "go.mod", "pom.xml",
+             "build.gradle", "Cargo.toml", "Gemfile", "composer.json", "Dockerfile")
+INSTRUCTIONS = ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md")
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def fresh_stages() -> dict:
     return {stage: {"status": "pending", "evidence": [], "reason": ""} for stage in STAGES}
 
 
-def git_value(path: Path, *arguments: str) -> str:
-    result = subprocess.run(
-        ["git", "-C", str(path), *arguments],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+def git_output(path: Path, *arguments: str) -> str:
+    result = subprocess.run(["git", "-C", str(path), *arguments], capture_output=True, text=True)
     if result.returncode:
         raise ValueError(f"Not an accessible Git repository: {path}")
     return result.stdout.strip()
 
 
-def parse_repositories(items: list[str]) -> list[dict]:
-    repositories = []
-    names = set()
+def checked_repo(path_text: str) -> Path:
+    path = Path(path_text).expanduser().resolve()
+    if not path.is_dir():
+        raise ValueError(f"Repository path does not exist: {path}")
+    root = Path(git_output(path, "rev-parse", "--show-toplevel")).resolve()
+    if root != path:
+        raise ValueError(f"Use the Git repository root: {root}")
+    return path
+
+
+def named_paths(items: list[str], kind: str) -> dict[str, Path]:
+    result = {}
     for item in items:
         name, separator, raw_path = item.partition("=")
-        if not separator or not IDENTIFIER.fullmatch(name) or name in names:
-            raise ValueError(f"Use a unique repository name=path: {item}")
-        path = Path(raw_path).expanduser().resolve()
-        if not path.is_dir():
-            raise ValueError(f"Repository path does not exist: {path}")
-        root = Path(git_value(path, "rev-parse", "--show-toplevel")).resolve()
-        if root != path:
-            raise ValueError(f"Use the Git repository root, not a subdirectory: {path} (root: {root})")
-        names.add(name)
-        repositories.append(
-            {
-                "name": name,
-                "path": str(path),
-                "head": git_value(path, "rev-parse", "HEAD"),
-                "branch": git_value(path, "branch", "--show-current"),
-                "role": "",
-                "languages": [],
-                "change_ref": "",
-                "checks": [],
-                "stages": fresh_stages(),
-            }
-        )
-    if not repositories:
-        raise ValueError("At least one --repo name=path is required")
-    return repositories
+        if not separator or not IDENTIFIER.fullmatch(name) or name in result:
+            raise ValueError(f"Use unique {kind} id=path: {item}")
+        path = checked_repo(raw_path) if kind == "repository" else Path(raw_path).expanduser().resolve()
+        if kind == "policy" and not path.is_file():
+            raise ValueError(f"Policy file does not exist: {path}")
+        result[name] = path
+    return result
 
 
-def create_record(workspace: Path, task_id: str, request: str, repos: list[str], policies: list[str]) -> Path:
-    if not IDENTIFIER.fullmatch(task_id):
-        raise ValueError("Task ID must be lowercase letters, digits, and hyphens, starting with a letter")
+def github_slug(value: str) -> str | None:
+    match = GITHUB_REPO.fullmatch(value)
+    return f"{match.group(1)}/{match.group(2)}".lower() if match else None
+
+
+def named_repositories(items: list[str], workspace: Path) -> tuple[dict[str, Path], dict[str, str]]:
+    paths, sources = {}, {}
+    for item in items:
+        repo_id, separator, raw_source = item.partition("=")
+        if not separator or not IDENTIFIER.fullmatch(repo_id) or repo_id in paths:
+            raise ValueError(f"Use unique repository id=path-or-GitHub-repo: {item}")
+        local = Path(raw_source).expanduser()
+        if local.is_dir():
+            paths[repo_id] = checked_repo(str(local))
+            continue
+        slug = github_slug(raw_source)
+        if not slug:
+            raise ValueError(f"Repository is not a local checkout or GitHub owner/repo: {raw_source}")
+        destination = workspace / "repos" / repo_id
+        if destination.exists():
+            existing = checked_repo(str(destination))
+            remote = github_slug(git_output(existing, "remote", "get-url", "origin"))
+            if remote != slug:
+                raise ValueError(f"Clone destination belongs to another repository: {destination}")
+        paths[repo_id] = destination
+        sources[repo_id] = slug
+    for repo_id, slug in sources.items():
+        destination = paths[repo_id]
+        if destination.exists():
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        clone_github(slug, destination)
+        checked_repo(str(destination))
+    return paths, sources
+
+
+def clone_github(slug: str, destination: Path) -> None:
+    try:
+        result = subprocess.run(["gh", "repo", "clone", slug, str(destination)],
+                                capture_output=True, text=True)
+    except FileNotFoundError as error:
+        raise ValueError("GitHub CLI (gh) is required to clone repository URLs") from error
+    if result.returncode:
+        raise ValueError(f"Could not clone {slug}; check GitHub access and {destination}")
+
+
+def relative_or_none(workspace: Path, path: Path) -> str | None:
+    try:
+        return str(path.relative_to(workspace)) or "."
+    except ValueError:
+        return None
+
+
+def scan_repo(path: Path) -> dict:
+    names = git_output(path, "ls-files", "-z").split("\0")
+    counts = Counter(LANGUAGES[Path(name).suffix.lower()] for name in names
+                     if Path(name).suffix.lower() in LANGUAGES)
+    return {
+        "languages": [name for name, _ in counts.most_common(5)],
+        "manifests": [name for name in MANIFESTS if (path / name).is_file()],
+        "instructions": [name for name in INSTRUCTIONS if (path / name).is_file()],
+        "head": git_output(path, "rev-parse", "HEAD"),
+    }
+
+
+def manager_prompt(repo_ids: list[str]) -> str:
+    return (
+        f"Act as the AIDLC manager for repositories {', '.join(repo_ids)}. Read .aidlc/workspace.json "
+        "and the current .aidlc/tasks/<task-id>/status.json. Resolve local checkouts through "
+        ".aidlc/local.json when needed. Use aidlc-run and aidlc-map. Delegate bounded, independent "
+        "repository work to the matching aidlc repo agent when this host supports delegation; "
+        "otherwise work sequentially. Never send two agents to edit the same checkout concurrently. "
+        "Verify cross-repository contracts and integration checks, update the task record after "
+        "handoffs, and retain all human approval gates. Do not treat generated profiles as access grants."
+    )
+
+
+def repo_prompt(repo_id: str, languages: list[str], manifests: list[str]) -> str:
+    return (
+        f"You are the AIDLC specialist for repository {repo_id}. The onboarding scan found "
+        f"languages {', '.join(languages) or 'unknown'} and manifests {', '.join(manifests) or 'none'}; "
+        "recheck these before relying on them. Read .aidlc/workspace.json, "
+        f"the current task record, and the local binding for {repo_id}. Inspect that repository's "
+        "own instructions, skills, build manifests, and relevant code before acting. Change only "
+        "your assigned repository unless the manager explicitly expands scope. Return concise "
+        "findings, contract impacts, changed paths, test commands and observed results. Keep code "
+        "minimal. Never claim another repository's checks or a human approval."
+    )
+
+
+def agent_files(workspace: Path, platform: str, repositories: list[dict]) -> dict[Path, str]:
+    files = {}
+    repo_ids = [repo["id"] for repo in repositories]
+    roles = [("manager", "Coordinate the AIDLC task across repositories", manager_prompt(repo_ids))]
+    roles += [
+        (repo["id"], f"Work on AIDLC repository {repo['id']}",
+         repo_prompt(repo["id"], repo["languages"], repo["manifests"]))
+        for repo in repositories
+    ]
+    for role, description, prompt in roles:
+        name = "aidlc_" + role.replace("-", "_")
+        if platform in {"codex", "all"}:
+            files[workspace / ".codex/agents" / f"{name}.toml"] = (
+                f"name = {json.dumps(name)}\n"
+                f"description = {json.dumps(description)}\n"
+                f"developer_instructions = {json.dumps(prompt)}\n"
+            )
+        if platform in {"claude", "all"}:
+            files[workspace / ".claude/agents" / f"{name}.md"] = (
+                f"---\nname: {name}\ndescription: {description}\n---\n\n{prompt}\n"
+            )
+        if platform in {"copilot", "all"}:
+            files[workspace / ".github/agents" / f"{name}.agent.md"] = (
+                f"---\nname: {name}\ndescription: {description}\n---\n\n{prompt}\n"
+            )
+    return files
+
+
+def save_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as output:
+        json.dump(value, output, indent=2)
+        output.write("\n")
+
+
+def sha256_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def onboard(workspace: Path, repos: list[str], policies: list[str], platform: str = "codex") -> Path:
+    workspace = workspace.resolve()
     if not workspace.is_dir():
         raise ValueError(f"Workspace does not exist: {workspace}")
-    repositories = parse_repositories(repos)
-    policy_paths = []
-    for raw_path in policies:
-        path = Path(raw_path).expanduser().resolve()
-        if not path.is_file():
-            raise ValueError(f"Policy file does not exist: {path}")
-        policy_paths.append(str(path))
-    destination = workspace / ".aidlc" / "tasks" / task_id / "status.json"
-    if destination.exists():
-        raise ValueError(f"Task record already exists: {destination}")
-    record = {
+    manifest_path = workspace / ".aidlc/workspace.json"
+    local_path = workspace / ".aidlc/local.json"
+    if manifest_path.exists() or local_path.exists():
+        raise ValueError("Workspace already onboarded; use bind for another machine")
+    policy_paths = named_paths(policies, "policy")
+    repo_paths, repo_sources = named_repositories(repos, workspace)
+    if not repo_paths:
+        raise ValueError("At least one --repo id=path-or-GitHub-repo is required")
+    manifest = {
         "schema_version": 1,
-        "task_id": task_id,
-        "request": request,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "repositories": repositories,
+        "repositories": [
+            {"id": repo_id, "relative_path": relative_or_none(workspace, path),
+             "github_repo": repo_sources.get(repo_id), **scan_repo(path)}
+            for repo_id, path in repo_paths.items()
+        ],
+        "policies": [
+            {"id": policy_id, "relative_path": relative_or_none(workspace, path)}
+            for policy_id, path in policy_paths.items()
+        ],
+    }
+    local = {"repositories": {key: str(path) for key, path in repo_paths.items()},
+             "policies": {key: str(path) for key, path in policy_paths.items()}}
+    profiles = agent_files(workspace, platform, manifest["repositories"])
+    manifest["generated_agents"] = [
+        {"path": str(path.relative_to(workspace)), "sha256": sha256_text(content)}
+        for path, content in profiles.items()
+        if not path.exists()
+    ]
+    conflicts = [path for path, content in profiles.items() if path.exists() and path.read_text() != content]
+    if conflicts:
+        raise ValueError(f"Existing agent profile differs: {conflicts[0]}")
+    ignore = workspace / ".gitignore"
+    if ignore.exists() and not ignore.is_file():
+        raise ValueError(f"Cannot update .gitignore: {ignore}")
+    for path, content in profiles.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text(content, encoding="utf-8")
+    save_json(manifest_path, manifest)
+    save_json(local_path, local)
+    local_path.chmod(0o600)
+    old_ignore = ignore.read_text(encoding="utf-8") if ignore.exists() else ""
+    additions = [line for line in ([".aidlc/local.json"] + (["/repos/"] if repo_sources else []))
+                 if line not in old_ignore.splitlines()]
+    if additions:
+        ignore.write_text(old_ignore.rstrip("\n") + "\n" + "\n".join(additions) + "\n",
+                          encoding="utf-8")
+    return manifest_path
+
+
+def cleanup(workspace: Path) -> list[Path]:
+    workspace = workspace.resolve()
+    manifest_path = workspace / ".aidlc/workspace.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if list((workspace / ".aidlc/tasks").glob("*/status.json")):
+        raise ValueError("Task records exist; archive them before removing the workspace manifest")
+    profiles = []
+    for item in manifest.get("generated_agents", []):
+        path = (workspace / item["path"]).resolve()
+        if not path.is_relative_to(workspace) or not path.is_file():
+            raise ValueError(f"Generated agent profile is missing or outside workspace: {path}")
+        if sha256_text(path.read_text(encoding="utf-8")) != item["sha256"]:
+            raise ValueError(f"Generated agent profile was edited; merge manually: {path}")
+        profiles.append(path)
+    for path in profiles:
+        path.unlink()
+    local_path = workspace / ".aidlc/local.json"
+    if local_path.exists():
+        local_path.unlink()
+    manifest_path.unlink()
+    return profiles
+
+
+def bind(workspace: Path, repos: list[str], policies: list[str]) -> Path:
+    manifest = json.loads((workspace / ".aidlc/workspace.json").read_text(encoding="utf-8"))
+    repo_paths = named_paths(repos, "repository")
+    policy_paths = named_paths(policies, "policy")
+    known_repos = {repo["id"] for repo in manifest["repositories"]}
+    known_policies = {policy["id"] for policy in manifest["policies"]}
+    if not set(repo_paths) <= known_repos or not set(policy_paths) <= known_policies:
+        raise ValueError("Binding contains an ID not present in workspace.json")
+    local_path = workspace / ".aidlc/local.json"
+    local = json.loads(local_path.read_text()) if local_path.exists() else {"repositories": {}, "policies": {}}
+    local["repositories"].update({key: str(path) for key, path in repo_paths.items()})
+    local["policies"].update({key: str(path) for key, path in policy_paths.items()})
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    local_path.write_text(json.dumps(local, indent=2) + "\n", encoding="utf-8")
+    local_path.chmod(0o600)
+    return local_path
+
+
+def create_record(workspace: Path, task_id: str, request: str, repos: list[str] | None = None,
+                  policies: list[str] | None = None, repo_ids: list[str] | None = None) -> Path:
+    workspace = workspace.resolve()
+    if not IDENTIFIER.fullmatch(task_id):
+        raise ValueError("Task ID must start with a lowercase letter and contain only letters, digits, and hyphens")
+    manifest_path = workspace / ".aidlc/workspace.json"
+    if not manifest_path.exists():
+        supplied = repos or []
+        if not supplied:
+            repo = checked_repo(str(workspace))
+            repo_id = re.sub(r"[^a-z0-9-]+", "-", repo.name.lower()).strip("-")
+            if not repo_id or not repo_id[0].isalpha():
+                repo_id = "repo-" + repo_id
+            supplied = [f"{repo_id}={repo}"]
+        named_policies = [f"policy-{index}={path}" for index, path in enumerate(policies or [], 1)]
+        onboard(workspace, supplied, named_policies, platform="none")
+    elif repos or policies:
+        raise ValueError("Workspace already onboarded; select --repo-id rather than passing paths")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    local_path = workspace / ".aidlc/local.json"
+    local = json.loads(local_path.read_text(encoding="utf-8")) if local_path.exists() else {}
+    selected = repo_ids or [repo["id"] for repo in manifest["repositories"]]
+    catalog = {repo["id"]: repo for repo in manifest["repositories"]}
+    if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(catalog):
+        raise ValueError("Select unique repository IDs from workspace.json")
+    current_heads = {}
+    for repo_id in selected:
+        path = resolve_path(workspace, catalog[repo_id], local, "repositories")
+        if not path:
+            raise ValueError(f"Repository not bound on this machine: {repo_id}; run workspace.py bind")
+        current_heads[repo_id] = git_output(checked_repo(str(path)), "rev-parse", "HEAD")
+    record_path = workspace / ".aidlc/tasks" / task_id / "status.json"
+    if record_path.exists():
+        raise ValueError(f"Task record already exists: {record_path}")
+    record = {
+        "schema_version": 2, "task_id": task_id, "request": request, "created_at": now(),
+        "repositories": [
+            {"id": repo_id, "head": current_heads[repo_id], "role": "", "change_ref": "",
+             "checks": [], "stages": fresh_stages()} for repo_id in selected
+        ],
         "dependency_edges": [],
-        "policies": policy_paths,
+        "policies": [policy["id"] for policy in manifest["policies"]],
         "stages": fresh_stages(),
         "approvals": {
-            name: {"status": "pending", "actor": "", "evidence": ""} for name in APPROVALS
+            name: {"required": None, "status": "pending", "actor": "", "evidence": "",
+                   "recorded_at": "", "reason": ""} for name in APPROVAL_STAGES.values()
         },
-        "next_action": "Map the affected repositories and define acceptance criteria.",
+        "next_action": "Map affected repositories and define acceptance criteria.",
     }
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with destination.open("x", encoding="utf-8") as output:
-        json.dump(record, output, indent=2)
-        output.write("\n")
-    return destination
+    save_json(record_path, record)
+    return record_path
+
+
+def meaningful(value: object, minimum: int = 7) -> bool:
+    return isinstance(value, str) and len(value.strip()) >= minimum and value.strip().lower() not in PLACEHOLDERS
+
+
+def machine_specific_reference(value: object) -> bool:
+    return isinstance(value, str) and (
+        value.startswith(("/", "~")) or bool(re.match(r"^[A-Za-z]:[\\/]", value))
+    )
 
 
 def validate_stages(stages: dict, label: str) -> list[str]:
@@ -108,82 +364,174 @@ def validate_stages(stages: dict, label: str) -> list[str]:
         status = stage.get("status")
         if status not in STAGE_STATUSES:
             errors.append(f"Invalid {label} {name} status: {status}")
-        if status == "done" and not stage.get("evidence"):
-            errors.append(f"Done stage lacks evidence: {label} {name}")
-        if status == "not_applicable" and not stage.get("reason"):
-            errors.append(f"Skipped stage lacks a reason: {label} {name}")
+        if status == "done" and not any(meaningful(item) for item in stage.get("evidence", [])):
+            errors.append(f"Done stage lacks concrete evidence: {label} {name}")
+        if any(machine_specific_reference(item) for item in stage.get("evidence", [])):
+            errors.append(f"Stage evidence uses a machine-specific path: {label} {name}")
+        if status == "not_applicable" and not meaningful(stage.get("reason"), 12):
+            errors.append(f"Skipped stage lacks a concrete reason: {label} {name}")
     return errors
 
 
 def validate_record(record: dict) -> list[str]:
     errors = []
-    if record.get("schema_version") != 1:
-        errors.append("Unsupported schema_version")
-    names = {repo.get("name") for repo in record.get("repositories", [])}
-    if not names or None in names or len(names) != len(record.get("repositories", [])):
-        errors.append("repositories must have unique names")
-    for repo in record.get("repositories", []):
-        errors.extend(validate_stages(repo.get("stages", {}), f"repository {repo.get('name')}"))
+    if record.get("schema_version") != 2:
+        errors.append("Unsupported schema_version; create a version 2 task record")
+    repos = record.get("repositories", [])
+    ids = [repo.get("id") for repo in repos]
+    if not ids or len(ids) != len(set(ids)) or any(
+        not isinstance(value, str) or not IDENTIFIER.fullmatch(value) for value in ids
+    ):
+        errors.append("repositories must have unique IDs")
+    for repo in repos:
+        if "path" in repo:
+            errors.append(f"Absolute path embedded in task record: {repo.get('id')}")
+        if machine_specific_reference(repo.get("change_ref")):
+            errors.append(f"Change reference uses a machine-specific path: {repo.get('id')}")
+        errors.extend(validate_stages(repo.get("stages", {}), f"repository {repo.get('id')}"))
     for edge in record.get("dependency_edges", []):
-        if edge.get("from") not in names or edge.get("to") not in names:
+        if edge.get("from") not in ids or edge.get("to") not in ids:
             errors.append(f"Unknown repository in dependency edge: {edge}")
-        if not edge.get("evidence"):
-            errors.append(f"Dependency edge lacks evidence: {edge}")
-    errors.extend(validate_stages(record.get("stages", {}), "overall"))
+        if not meaningful(edge.get("evidence")):
+            errors.append(f"Dependency edge lacks concrete evidence: {edge}")
+        if machine_specific_reference(edge.get("evidence")):
+            errors.append(f"Dependency edge uses a machine-specific path: {edge}")
+    if any(not isinstance(policy, str) or not IDENTIFIER.fullmatch(policy)
+           for policy in record.get("policies", [])):
+        errors.append("Policies must use portable IDs")
+    stages = record.get("stages", {})
+    errors.extend(validate_stages(stages, "overall"))
+    if len(ids) > 1 and stages.get("design", {}).get("status") == "not_applicable":
+        errors.append("Design impact analysis is required for a multi-repository task")
+    if any(repo.get("change_ref") for repo in repos) and stages.get("review", {}).get("status") == "not_applicable":
+        errors.append("Review is required when code changed")
     for name in STAGES:
-        if record.get("stages", {}).get(name, {}).get("status") == "done":
-            incomplete = [
-                repo.get("name") for repo in record.get("repositories", [])
-                if repo.get("stages", {}).get(name, {}).get("status") not in {"done", "not_applicable"}
-            ]
+        if stages.get(name, {}).get("status") == "done":
+            incomplete = [repo.get("id") for repo in repos
+                          if repo.get("stages", {}).get(name, {}).get("status") not in {"done", "not_applicable"}]
             if incomplete:
                 errors.append(f"Overall {name} is done but repositories are incomplete: {', '.join(incomplete)}")
     approvals = record.get("approvals", {})
-    for name in APPROVALS:
+    for name in APPROVAL_STAGES.values():
         approval = approvals.get(name, {})
         status = approval.get("status")
         if status not in APPROVAL_STATUSES:
             errors.append(f"Invalid {name} approval status: {status}")
-        if status == "approved" and (not approval.get("actor") or not approval.get("evidence")):
-            errors.append(f"Approved checkpoint lacks actor or evidence: {name}")
+        if approval.get("required") not in {True, False, None}:
+            errors.append(f"Invalid {name} required value")
+        if status == "approved":
+            actor = approval.get("actor", "")
+            if not meaningful(actor, 3) or actor.strip().lower() in {"ai", "agent", "codex", "claude", "copilot"}:
+                errors.append(f"Approved checkpoint lacks a named human actor: {name}")
+            if not meaningful(approval.get("evidence"), 10):
+                errors.append(f"Approved checkpoint lacks an evidence reference: {name}")
+            if machine_specific_reference(approval.get("evidence")):
+                errors.append(f"Approval evidence uses a machine-specific path: {name}")
+            try:
+                stamped = datetime.fromisoformat(approval.get("recorded_at", ""))
+                if stamped.tzinfo is None:
+                    raise ValueError("timestamp must include a timezone")
+            except (TypeError, ValueError):
+                errors.append(f"Approved checkpoint lacks recorded_at ISO timestamp: {name}")
+        if status == "not_required" and not meaningful(approval.get("reason"), 12):
+            errors.append(f"Not-required checkpoint lacks a concrete reason: {name}")
+    for stage_name, approval_name in APPROVAL_STAGES.items():
+        if stages.get(stage_name, {}).get("status") == "done":
+            approval = approvals.get(approval_name, {})
+            if approval.get("required") is None:
+                errors.append(f"Decide whether {approval_name} approval is required before completing {stage_name}")
+            elif approval.get("required") is True and approval.get("status") != "approved":
+                errors.append(f"Required {approval_name} approval is missing before completing {stage_name}")
+            elif approval.get("required") is False and approval.get("status") != "not_required":
+                errors.append(f"Record why {approval_name} approval is not required before completing {stage_name}")
+    return errors
+
+
+def resolve_path(workspace: Path, descriptor: dict, local: dict, kind: str) -> Path | None:
+    relative = descriptor.get("relative_path")
+    if relative is not None:
+        candidate = (workspace / relative).resolve()
+        if candidate.exists():
+            return candidate
+    bound = local.get(kind, {}).get(descriptor["id"])
+    return Path(bound).resolve() if bound else None
+
+
+def check_record(record_path: Path) -> list[str]:
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    errors = validate_record(record)
+    workspace = record_path.resolve().parents[3]
+    manifest = json.loads((workspace / ".aidlc/workspace.json").read_text(encoding="utf-8"))
+    local_path = workspace / ".aidlc/local.json"
+    local = json.loads(local_path.read_text(encoding="utf-8")) if local_path.exists() else {}
+    catalog = {repo["id"]: repo for repo in manifest["repositories"]}
+    for repo in record.get("repositories", []):
+        descriptor = catalog.get(repo.get("id"))
+        if not descriptor:
+            errors.append(f"Repository missing from workspace manifest: {repo.get('id')}")
+        elif not resolve_path(workspace, descriptor, local, "repositories"):
+            errors.append(f"Repository not bound on this machine: {repo['id']}; run workspace.py bind")
+        else:
+            try:
+                path = checked_repo(str(resolve_path(workspace, descriptor, local, "repositories")))
+                expected = descriptor.get("github_repo")
+                if expected and github_slug(git_output(path, "remote", "get-url", "origin")) != expected:
+                    errors.append(f"Repository binding has wrong GitHub origin: {repo['id']}")
+            except ValueError:
+                errors.append(f"Repository binding is not a Git root: {repo['id']}")
+    policy_catalog = {policy["id"]: policy for policy in manifest.get("policies", [])}
+    for policy_id in record.get("policies", []):
+        descriptor = policy_catalog.get(policy_id)
+        if not descriptor or not resolve_path(workspace, descriptor, local, "policies"):
+            errors.append(f"Policy not bound on this machine: {policy_id}; run workspace.py bind")
     return errors
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    init = commands.add_parser("init", help="Create a task record without changing repositories")
-    init.add_argument("--workspace", type=Path, required=True)
+    onboarding = commands.add_parser("onboard", help="Inspect listed repositories and generate scoped agent profiles")
+    onboarding.add_argument("--workspace", type=Path, required=True)
+    onboarding.add_argument("--repo", action="append", default=[], help="Repeat id=checkout-path or id=GitHub-owner/repo")
+    onboarding.add_argument("--policy", action="append", default=[], help="Repeat id=policy-path")
+    onboarding.add_argument("--platform", choices=("codex", "claude", "copilot", "all", "none"), default="codex")
+    rebinding = commands.add_parser("bind", help="Bind portable repository IDs to this machine's checkouts")
+    rebinding.add_argument("--workspace", type=Path, required=True)
+    rebinding.add_argument("--repo", action="append", default=[], help="Repeat id=checkout-path")
+    rebinding.add_argument("--policy", action="append", default=[], help="Repeat id=policy-path")
+    removing = commands.add_parser("cleanup", help="Remove unedited agent profiles and onboarding files when no task records exist")
+    removing.add_argument("--workspace", type=Path, required=True)
+    init = commands.add_parser("init", help="Create a task record; auto-onboard the current repo if needed")
+    init.add_argument("--workspace", type=Path, default=Path.cwd())
     init.add_argument("--task", required=True)
     init.add_argument("--request", default="")
-    init.add_argument("--repo", action="append", default=[], help="Repeat name=/absolute/repo/path")
-    init.add_argument("--policy", action="append", default=[], help="Optional explicit company/project policy file")
-    check = commands.add_parser("check", help="Validate and summarize a task record")
+    init.add_argument("--repo-id", action="append", default=[], help="Select IDs from an onboarded workspace")
+    init.add_argument("--repo", action="append", default=[], help="Legacy first-use id=checkout-path")
+    init.add_argument("--policy", action="append", default=[], help="Legacy first-use policy path")
+    check = commands.add_parser("check", help="Validate a task record and local bindings")
     check.add_argument("record", type=Path)
     args = parser.parse_args()
     try:
-        if args.command == "init":
-            path = create_record(args.workspace.resolve(), args.task, args.request, args.repo, args.policy)
-            print(path)
+        if args.command == "onboard":
+            print(onboard(args.workspace, args.repo, args.policy, args.platform))
+        elif args.command == "bind":
+            print(bind(args.workspace.resolve(), args.repo, args.policy))
+        elif args.command == "cleanup":
+            for path in cleanup(args.workspace):
+                print(f"Removed: {path}")
+        elif args.command == "init":
+            print(create_record(args.workspace, args.task, args.request, args.repo, args.policy, args.repo_id))
         else:
-            record = json.loads(args.record.read_text(encoding="utf-8"))
-            errors = validate_record(record)
+            errors = check_record(args.record)
             for error in errors:
                 print(f"ERROR: {error}", file=sys.stderr)
             if errors:
                 return 1
+            record = json.loads(args.record.read_text(encoding="utf-8"))
             print(f"Task: {record['task_id']}")
-            print("Repositories: " + ", ".join(repo["name"] for repo in record["repositories"]))
-            for name in STAGES:
-                print(f"{name}: {record['stages'][name]['status']}")
-            for repo in record["repositories"]:
-                active = ", ".join(
-                    f"{name}={repo['stages'][name]['status']}" for name in STAGES
-                    if repo["stages"][name]["status"] != "pending"
-                )
-                print(f"{repo['name']}: {active or 'all stages pending'}")
-            print(f"Next: {record.get('next_action', '')}")
-    except (ValueError, OSError, json.JSONDecodeError, KeyError) as error:
+            print("Repositories: " + ", ".join(repo["id"] for repo in record["repositories"]))
+            print("Next: " + record.get("next_action", ""))
+    except (ValueError, OSError, KeyError, TypeError, json.JSONDecodeError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
     return 0

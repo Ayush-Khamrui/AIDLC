@@ -1,6 +1,7 @@
 import contextlib
 import importlib.util
 import io
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,7 +22,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(result, 0)
             for skills_dir in (".agents/skills", ".github/skills", ".claude/skills"):
                 self.assertTrue((target / skills_dir / "aidlc-run/SKILL.md").is_file())
-                self.assertEqual(len(list((target / skills_dir).glob("*/SKILL.md"))), 11)
+                self.assertEqual(len(list((target / skills_dir).glob("*/SKILL.md"))), 12)
                 self.assertTrue((target / skills_dir / "aidlc-run/scripts/workspace.py").is_file())
             for file in ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"):
                 self.assertTrue((target / file).is_file())
@@ -66,6 +67,34 @@ class InstallTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(INSTALLER.install(target, ["claude"], True, upgrade=True), 1)
             self.assertIn("local edit", skill.read_text())
+
+    def test_uninstall_removes_only_managed_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            instructions = target / "AGENTS.md"
+            instructions.write_text("Company policy stays.\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(INSTALLER.install(target, ["codex"], True), 0)
+                self.assertEqual(INSTALLER.install(target, ["codex"], True,
+                                                   dry_run=True, uninstall=True), 0)
+            self.assertTrue((target / ".agents/skills/aidlc-run").exists())
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(INSTALLER.install(target, ["codex"], True, uninstall=True), 0)
+            self.assertFalse((target / ".agents/skills/aidlc-run").exists())
+            self.assertIn("Company policy stays.", instructions.read_text())
+            self.assertNotIn(INSTALLER.START, instructions.read_text())
+
+    def test_upgrade_removes_obsolete_managed_skill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(INSTALLER.install(target, ["codex"], False), 0)
+            skills_home = target / ".agents/skills"
+            obsolete = skills_home / "aidlc-obsolete"
+            shutil.copytree(skills_home / "aidlc-build", obsolete)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(INSTALLER.install(target, ["codex"], False, upgrade=True), 0)
+            self.assertFalse(obsolete.exists())
 
 
 if __name__ == "__main__":
