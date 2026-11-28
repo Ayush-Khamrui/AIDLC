@@ -1,0 +1,13 @@
+{
+  "name": "aidlc",
+  "displayName": "AIDLC",
+  "description": "Run software changes from intake through operations with evidence and human checkpoints",
+  "version": "0.1.0",
+  "author": {
+    "name": "Ayush Khamrui",
+    "url": "https://github.com/Ayush-Khamrui"
+  },
+  "homepage": "https://github.com/Ayush-Khamrui/AIDLC",
+  "repository": "https://github.com/Ayush-Khamrui/AIDLC",
+  "keywords": ["sdlc", "ai-agents", "software-delivery", "agent-skills"]
+}

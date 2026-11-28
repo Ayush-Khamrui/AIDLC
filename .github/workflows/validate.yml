@@ -1,0 +1,28 @@
+name: Validate package
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate JSON and skill manifests
+        run: |
+          python -m json.tool .claude-plugin/plugin.json >/dev/null
+          python - <<'PY'
+          from pathlib import Path
+          skills = list(Path('skills').glob('*/SKILL.md'))
+          assert len(skills) == 8, f'Expected 8 skills, found {len(skills)}'
+          for skill in skills:
+              content = skill.read_text()
+              assert content.startswith('---\n'), skill
+              assert '\nname: ' in content and '\ndescription: ' in content, skill
+          PY
+      - name: Test installer
+        run: python -m unittest discover -s tests -v
