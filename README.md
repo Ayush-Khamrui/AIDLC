@@ -51,6 +51,21 @@ For a task touching only some onboarded repositories, pass repeated `--repo-id` 
 
 ## Stage evidence and approvals
 
+### Lightweight workflow core
+
+`aidlc-run` selects a profile from the task; the user can name one explicitly. The built-in routes are `focused` (plan, build, test, review), `standard` (adds design), `release` (plan, review, deploy, operate), and `full` (all seven stages). Run `workspace.py profiles` to see them. A multi-repository task must include design impact analysis. Teams can add a custom route with `.aidlc/profiles.json`, for example `{"contract-change":["plan","design","build","test","review"]}`. Stage names must follow lifecycle order, and built-in names cannot be overwritten. An omitted stage can be activated before later work starts.
+
+Each new task has a `status.json` and a small `audit.jsonl` beside it. The CLI records each stage transition, approval decision, repository reference, and dependency edge with a chained hash and the resulting state hash. `check` detects an edited record or broken audit chain; hashes detect local inconsistency, not the real identity of a human approver. The manager should be the only writer of a multi-repository task record.
+
+```bash
+python3 AIDLC/skills/aidlc-run/scripts/workspace.py init --workspace /work/checkout-change --task checkout-update --profile standard --request "Update checkout"
+python3 AIDLC/skills/aidlc-run/scripts/workspace.py next /work/checkout-change/.aidlc/tasks/checkout-update/status.json
+python3 AIDLC/skills/aidlc-run/scripts/workspace.py stage /work/checkout-change/.aidlc/tasks/checkout-update/status.json plan in_progress
+python3 AIDLC/skills/aidlc-run/scripts/workspace.py check /work/checkout-change/.aidlc/tasks/checkout-update/status.json
+```
+
+Use `stage` to record repository progress with `--repo-id`, then finish the overall stage with `--evidence`. `approval` records a human decision or a reason no approval is required; `repo` and `edge` record cross-repository evidence. `activate` adds a stage omitted by the profile. `reopen` resets a stage and later work when new evidence invalidates them. Run `workspace.py <command> --help` for arguments. Existing version 2 task records remain readable by `check`; new transitions require a version 3 task record.
+
 | Stage | Agent responsibility | Human checkpoint when required |
 | --- | --- | --- |
 | Plan | Scope and acceptance criteria | Product owner scope decision |

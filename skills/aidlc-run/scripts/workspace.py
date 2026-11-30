@@ -4,15 +4,23 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 
 STAGES = ("plan", "design", "build", "test", "review", "deploy", "operate")
+PROFILES = {
+    "focused": ("plan", "build", "test", "review"),
+    "standard": ("plan", "design", "build", "test", "review"),
+    "release": ("plan", "review", "deploy", "operate"),
+    "full": STAGES,
+}
 APPROVAL_STAGES = {"plan": "scope", "design": "design", "review": "pull_request", "deploy": "production"}
 STAGE_STATUSES = {"pending", "in_progress", "done", "blocked", "pending_approval", "not_applicable"}
 APPROVAL_STATUSES = {"pending", "approved", "rejected", "not_required"}
@@ -36,8 +44,33 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def fresh_stages() -> dict:
-    return {stage: {"status": "pending", "evidence": [], "reason": ""} for stage in STAGES}
+def fresh_stages(profile: str | None = None, included: tuple[str, ...] | None = None) -> dict:
+    return {
+        stage: {"status": "pending" if included is None or stage in included else "not_applicable",
+                "evidence": [], "reason": "" if included is None or stage in included
+                else f"Excluded by the {profile} task profile"}
+        for stage in STAGES
+    }
+
+
+def profile_stages(workspace: Path, profile: str) -> tuple[str, ...]:
+    profiles = dict(PROFILES)
+    custom = workspace / ".aidlc/profiles.json"
+    if custom.exists():
+        value = json.loads(custom.read_text(encoding="utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError(".aidlc/profiles.json must be an object of profile names to stage lists")
+        for name, stages in value.items():
+            if not isinstance(name, str) or not IDENTIFIER.fullmatch(name) or name in PROFILES:
+                raise ValueError(f"Invalid or reserved profile name: {name}")
+            if not isinstance(stages, list) or not stages or len(stages) != len(set(stages)) or any(
+                stage not in STAGES for stage in stages
+            ) or stages != [stage for stage in STAGES if stage in stages] or "plan" not in stages:
+                raise ValueError(f"Invalid stage route for profile: {name}")
+            profiles[name] = tuple(stages)
+    if profile not in profiles:
+        raise ValueError(f"Unknown profile: {profile}; choose {', '.join(profiles)}")
+    return profiles[profile]
 
 
 def git_output(path: Path, *arguments: str) -> str:
@@ -199,6 +232,73 @@ def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def digest(value: dict) -> str:
+    return sha256_text(json.dumps(value, sort_keys=True, separators=(",", ":")))
+
+
+def audit_path(record_path: Path) -> Path:
+    return record_path.parent / "audit.jsonl"
+
+
+def read_audit(record_path: Path) -> list[dict]:
+    path = audit_path(record_path)
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def append_audit(record_path: Path, action: str, details: dict, record: dict) -> None:
+    events = read_audit(record_path)
+    event = {"seq": len(events) + 1, "at": now(), "action": action,
+             "details": details, "state_hash": digest(record),
+             "previous_hash": events[-1]["hash"] if events else ""}
+    event["hash"] = digest(event)
+    with audit_path(record_path).open("a", encoding="utf-8") as output:
+        output.write(json.dumps(event, sort_keys=True) + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def validate_audit(record_path: Path, record: dict) -> list[str]:
+    if record.get("schema_version") != 3:
+        return ["Audited task record cannot be downgraded"] if audit_path(record_path).exists() else []
+    try:
+        events = read_audit(record_path)
+        if not events:
+            return ["Audit log is missing or empty"]
+        previous = ""
+        for index, event in enumerate(events, 1):
+            if event.get("seq") != index or event.get("previous_hash") != previous:
+                return [f"Audit sequence or chain is broken at event {index}"]
+            actual_hash = event.get("hash")
+            if actual_hash != digest({key: value for key, value in event.items() if key != "hash"}):
+                return [f"Audit event {index} was modified"]
+            previous = actual_hash
+        if events[-1].get("state_hash") != digest(record):
+            return ["Task record differs from the last audited state; use workflow commands"]
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        return [f"Audit log is unreadable: {error}"]
+    return []
+
+
+def save_transition(record_path: Path, record: dict, action: str, details: dict) -> None:
+    errors = validate_record(record)
+    if errors:
+        raise ValueError("; ".join(errors))
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=record_path.parent,
+                                     prefix=".status-", delete=False) as output:
+        temporary = Path(output.name)
+        json.dump(record, output, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    try:
+        append_audit(record_path, action, details, record)
+        os.replace(temporary, record_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def onboard(workspace: Path, repos: list[str], policies: list[str], platform: str = "codex") -> Path:
     workspace = workspace.resolve()
     if not workspace.is_dir():
@@ -295,8 +395,10 @@ def bind(workspace: Path, repos: list[str], policies: list[str]) -> Path:
 
 
 def create_record(workspace: Path, task_id: str, request: str, repos: list[str] | None = None,
-                  policies: list[str] | None = None, repo_ids: list[str] | None = None) -> Path:
+                  policies: list[str] | None = None, repo_ids: list[str] | None = None,
+                  profile: str = "standard") -> Path:
     workspace = workspace.resolve()
+    included = profile_stages(workspace, profile)
     if not IDENTIFIER.fullmatch(task_id):
         raise ValueError("Task ID must start with a lowercase letter and contain only letters, digits, and hyphens")
     manifest_path = workspace / ".aidlc/workspace.json"
@@ -319,6 +421,8 @@ def create_record(workspace: Path, task_id: str, request: str, repos: list[str] 
     catalog = {repo["id"]: repo for repo in manifest["repositories"]}
     if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(catalog):
         raise ValueError("Select unique repository IDs from workspace.json")
+    if len(selected) > 1 and "design" not in included:
+        raise ValueError("Multi-repository tasks need a profile with design impact analysis")
     current_heads = {}
     for repo_id in selected:
         path = resolve_path(workspace, catalog[repo_id], local, "repositories")
@@ -329,21 +433,23 @@ def create_record(workspace: Path, task_id: str, request: str, repos: list[str] 
     if record_path.exists():
         raise ValueError(f"Task record already exists: {record_path}")
     record = {
-        "schema_version": 2, "task_id": task_id, "request": request, "created_at": now(),
+        "schema_version": 3, "task_id": task_id, "request": request, "created_at": now(),
+        "profile": profile, "included_stages": list(included),
         "repositories": [
             {"id": repo_id, "head": current_heads[repo_id], "role": "", "change_ref": "",
-             "checks": [], "stages": fresh_stages()} for repo_id in selected
+             "checks": [], "stages": fresh_stages(profile, included)} for repo_id in selected
         ],
         "dependency_edges": [],
         "policies": [policy["id"] for policy in manifest["policies"]],
-        "stages": fresh_stages(),
+        "stages": fresh_stages(profile, included),
         "approvals": {
             name: {"required": None, "status": "pending", "actor": "", "evidence": "",
                    "recorded_at": "", "reason": ""} for name in APPROVAL_STAGES.values()
         },
-        "next_action": "Map affected repositories and define acceptance criteria.",
+        "next_action": "Complete the plan stage and record its evidence.",
     }
     save_json(record_path, record)
+    append_audit(record_path, "task_created", {"profile": profile, "repositories": selected}, record)
     return record_path
 
 
@@ -375,8 +481,18 @@ def validate_stages(stages: dict, label: str) -> list[str]:
 
 def validate_record(record: dict) -> list[str]:
     errors = []
-    if record.get("schema_version") != 2:
-        errors.append("Unsupported schema_version; create a version 2 task record")
+    if record.get("schema_version") not in {2, 3}:
+        errors.append("Unsupported schema_version; expected version 2 or 3")
+    if record.get("schema_version") == 3:
+        included = record.get("included_stages")
+        if not isinstance(included, list) or not included or included != [
+            stage for stage in STAGES if stage in included
+        ] or len(included) != len(set(included)) or "plan" not in included:
+            errors.append("Task profile has an invalid stage route")
+        else:
+            for stage in STAGES:
+                if stage not in included and record.get("stages", {}).get(stage, {}).get("status") != "not_applicable":
+                    errors.append(f"Stage outside the task profile is active: {stage}")
     repos = record.get("repositories", [])
     ids = [repo.get("id") for repo in repos]
     if not ids or len(ids) != len(set(ids)) or any(
@@ -411,6 +527,11 @@ def validate_record(record: dict) -> list[str]:
                           if repo.get("stages", {}).get(name, {}).get("status") not in {"done", "not_applicable"}]
             if incomplete:
                 errors.append(f"Overall {name} is done but repositories are incomplete: {', '.join(incomplete)}")
+        if stages.get(name, {}).get("status") == "not_applicable":
+            incomplete = [repo.get("id") for repo in repos
+                          if repo.get("stages", {}).get(name, {}).get("status") != "not_applicable"]
+            if incomplete:
+                errors.append(f"Overall {name} is skipped but repositories are active: {', '.join(incomplete)}")
     approvals = record.get("approvals", {})
     for name in APPROVAL_STAGES.values():
         approval = approvals.get(name, {})
@@ -459,7 +580,7 @@ def resolve_path(workspace: Path, descriptor: dict, local: dict, kind: str) -> P
 
 def check_record(record_path: Path) -> list[str]:
     record = json.loads(record_path.read_text(encoding="utf-8"))
-    errors = validate_record(record)
+    errors = validate_record(record) + validate_audit(record_path, record)
     workspace = record_path.resolve().parents[3]
     manifest = json.loads((workspace / ".aidlc/workspace.json").read_text(encoding="utf-8"))
     local_path = workspace / ".aidlc/local.json"
@@ -487,6 +608,161 @@ def check_record(record_path: Path) -> list[str]:
     return errors
 
 
+def load_checked_record(record_path: Path) -> dict:
+    errors = check_record(record_path)
+    if errors:
+        raise ValueError("; ".join(errors))
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    if record["schema_version"] != 3:
+        raise ValueError("Legacy task records are read-only; start a new task for engine-managed transitions")
+    return record
+
+
+def next_stage(record: dict) -> str | None:
+    return next((stage for stage in record["included_stages"]
+                 if record["stages"][stage]["status"] not in {"done", "not_applicable"}), None)
+
+
+def transition_stage(record_path: Path, stage: str, status: str, repo_id: str | None = None,
+                     evidence: str = "", reason: str = "") -> dict:
+    record = load_checked_record(record_path)
+    if stage not in record["included_stages"]:
+        raise ValueError(f"Stage {stage} is outside the profile; activate it first")
+    if status not in STAGE_STATUSES - {"pending"}:
+        raise ValueError(f"Invalid transition target: {status}")
+    repository = next((repo for repo in record["repositories"] if repo["id"] == repo_id), None)
+    if repo_id and repository is None:
+        raise ValueError(f"Unknown repository ID: {repo_id}")
+    stages = repository["stages"] if repository else record["stages"]
+    current = stages[stage]["status"]
+    allowed = {
+        "pending": {"in_progress", "not_applicable"},
+        "in_progress": {"done", "blocked", "pending_approval", "not_applicable"},
+        "pending_approval": {"done", "in_progress", "blocked"},
+        "blocked": {"in_progress", "not_applicable"},
+    }
+    if status not in allowed.get(current, set()):
+        raise ValueError(f"Invalid {stage} transition: {current} -> {status}")
+    for earlier in record["included_stages"]:
+        if earlier == stage:
+            break
+        if record["stages"][earlier]["status"] not in {"done", "not_applicable"}:
+            raise ValueError(f"Complete {earlier} before starting {stage}")
+    if status in {"done", "pending_approval"}:
+        if evidence:
+            stages[stage]["evidence"].append(evidence)
+        if not any(meaningful(item) for item in stages[stage]["evidence"]):
+            raise ValueError(f"{stage} needs a concrete evidence reference")
+    if status == "not_applicable":
+        if not meaningful(reason, 12):
+            raise ValueError("Skipping a stage needs a concrete reason")
+        stages[stage]["reason"] = reason
+    if status == "blocked" and not meaningful(reason, 12):
+        raise ValueError("Blocking a stage needs a concrete reason")
+    stages[stage]["status"] = status
+    if not repository:
+        record["next_action"] = (f"Continue {stage}: {reason}" if status == "blocked" else
+                                 f"Complete {next_stage(record)} and record its evidence."
+                                 if next_stage(record) else "Task stages complete; report the outcome.")
+    save_transition(record_path, record, "stage_transition",
+                    {"stage": stage, "repository": repo_id, "from": current,
+                     "to": status, "evidence": evidence, "reason": reason})
+    return record
+
+
+def record_approval(record_path: Path, name: str, required: bool, actor: str = "",
+                    evidence: str = "", reason: str = "") -> dict:
+    record = load_checked_record(record_path)
+    if name not in APPROVAL_STAGES.values():
+        raise ValueError(f"Unknown approval checkpoint: {name}")
+    if record["approvals"][name]["required"] is not None:
+        raise ValueError(f"Approval decision already recorded: {name}")
+    record["approvals"][name] = {
+        "required": required, "status": "approved" if required else "not_required",
+        "actor": actor if required else "", "evidence": evidence if required else "",
+        "recorded_at": now() if required else "", "reason": reason if not required else "",
+    }
+    save_transition(record_path, record, "approval_recorded",
+                    {"checkpoint": name, **record["approvals"][name]})
+    return record
+
+
+def activate_stage(record_path: Path, stage: str) -> dict:
+    record = load_checked_record(record_path)
+    if stage not in STAGES or stage in record["included_stages"]:
+        raise ValueError(f"Stage cannot be activated: {stage}")
+    if any(record["stages"][later]["status"] not in {"pending", "not_applicable"}
+           for later in STAGES[STAGES.index(stage) + 1:]):
+        raise ValueError("Cannot activate a stage after later work has started")
+    record["included_stages"] = [item for item in STAGES
+                                 if item == stage or item in record["included_stages"]]
+    for stages in [record["stages"], *(repo["stages"] for repo in record["repositories"])]:
+        stages[stage] = {"status": "pending", "evidence": [], "reason": ""}
+    record["next_action"] = f"Complete {next_stage(record)} and record its evidence."
+    save_transition(record_path, record, "stage_activated", {"stage": stage})
+    return record
+
+
+def reopen_stage(record_path: Path, stage: str, reason: str) -> dict:
+    record = load_checked_record(record_path)
+    if stage not in record["included_stages"] or not meaningful(reason, 12):
+        raise ValueError("Reopening needs an included stage and a concrete reason")
+    reopened = [item for item in record["included_stages"] if STAGES.index(item) >= STAGES.index(stage)]
+    for stages in [record["stages"], *(repo["stages"] for repo in record["repositories"])]:
+        for item in reopened:
+            stages[item] = {"status": "pending", "evidence": [], "reason": ""}
+    for item in reopened:
+        checkpoint = APPROVAL_STAGES.get(item)
+        if checkpoint:
+            record["approvals"][checkpoint] = {
+                "required": None, "status": "pending", "actor": "", "evidence": "",
+                "recorded_at": "", "reason": ""}
+    record["next_action"] = f"Recheck {stage}: {reason}"
+    save_transition(record_path, record, "stage_reopened", {"stage": stage, "reason": reason})
+    return record
+
+
+def update_repository(record_path: Path, repo_id: str, role: str = "", change_ref: str = "",
+                      check: str = "") -> dict:
+    record = load_checked_record(record_path)
+    repository = next((repo for repo in record["repositories"] if repo["id"] == repo_id), None)
+    if repository is None:
+        raise ValueError(f"Unknown repository ID: {repo_id}")
+    if not any((role, change_ref, check)):
+        raise ValueError("Supply --role, --change-ref, or --check")
+    if role:
+        if not meaningful(role, 3):
+            raise ValueError("Repository role is too vague")
+        repository["role"] = role
+    if change_ref:
+        if not meaningful(change_ref) or machine_specific_reference(change_ref):
+            raise ValueError("Change reference must be a portable PR, commit, or artifact reference")
+        if change_ref != repository["change_ref"] and record["stages"]["review"]["status"] == "done":
+            raise ValueError("Review is complete; reopen review before recording a new change reference")
+        repository["change_ref"] = change_ref
+    if check:
+        if not meaningful(check) or machine_specific_reference(check):
+            raise ValueError("Check must name a portable command or result reference")
+        repository["checks"].append(check)
+    save_transition(record_path, record, "repository_updated",
+                    {"repository": repo_id, "role": role, "change_ref": change_ref, "check": check})
+    return record
+
+
+def add_dependency(record_path: Path, source: str, target: str, contract: str,
+                   evidence: str) -> dict:
+    record = load_checked_record(record_path)
+    ids = {repo["id"] for repo in record["repositories"]}
+    if source not in ids or target not in ids or source == target:
+        raise ValueError("Dependency must connect two different task repositories")
+    if not meaningful(contract) or not meaningful(evidence) or machine_specific_reference(evidence):
+        raise ValueError("Dependency needs a contract and portable evidence reference")
+    edge = {"from": source, "to": target, "contract": contract, "evidence": evidence}
+    record["dependency_edges"].append(edge)
+    save_transition(record_path, record, "dependency_added", edge)
+    return record
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -508,8 +784,46 @@ def main() -> int:
     init.add_argument("--repo-id", action="append", default=[], help="Select IDs from an onboarded workspace")
     init.add_argument("--repo", action="append", default=[], help="Legacy first-use id=checkout-path")
     init.add_argument("--policy", action="append", default=[], help="Legacy first-use policy path")
+    init.add_argument("--profile", default="standard", help="Built-in or workspace-defined task profile")
     check = commands.add_parser("check", help="Validate a task record and local bindings")
     check.add_argument("record", type=Path)
+    profiles = commands.add_parser("profiles", help="List task profiles and their stage routes")
+    profiles.add_argument("--workspace", type=Path, default=Path.cwd())
+    next_command = commands.add_parser("next", help="Show the next active stage")
+    next_command.add_argument("record", type=Path)
+    stage_command = commands.add_parser("stage", help="Make a validated, audited stage transition")
+    stage_command.add_argument("record", type=Path)
+    stage_command.add_argument("stage", choices=STAGES)
+    stage_command.add_argument("status", choices=sorted(STAGE_STATUSES - {"pending"}))
+    stage_command.add_argument("--repo-id", help="Update one repository before the overall stage")
+    stage_command.add_argument("--evidence", default="", help="Portable artifact or check reference")
+    stage_command.add_argument("--reason", default="", help="Reason when blocked or not applicable")
+    approval_command = commands.add_parser("approval", help="Record an observed human decision or a not-required reason")
+    approval_command.add_argument("record", type=Path)
+    approval_command.add_argument("checkpoint", choices=sorted(APPROVAL_STAGES.values()))
+    approval_command.add_argument("--required", choices=("yes", "no"), required=True)
+    approval_command.add_argument("--actor", default="", help="Named human who approved")
+    approval_command.add_argument("--evidence", default="", help="Decision or review reference")
+    approval_command.add_argument("--reason", default="", help="Why approval is not required")
+    activate = commands.add_parser("activate", help="Add a skipped profile stage before later work starts")
+    activate.add_argument("record", type=Path)
+    activate.add_argument("stage", choices=STAGES)
+    reopen = commands.add_parser("reopen", help="Reset a stage and later work after a material change")
+    reopen.add_argument("record", type=Path)
+    reopen.add_argument("stage", choices=STAGES)
+    reopen.add_argument("--reason", required=True)
+    repository_command = commands.add_parser("repo", help="Record a repository role, change, or check")
+    repository_command.add_argument("record", type=Path)
+    repository_command.add_argument("repo_id")
+    repository_command.add_argument("--role", default="")
+    repository_command.add_argument("--change-ref", default="")
+    repository_command.add_argument("--check", default="")
+    edge_command = commands.add_parser("edge", help="Record a cross-repository dependency")
+    edge_command.add_argument("record", type=Path)
+    edge_command.add_argument("source")
+    edge_command.add_argument("target")
+    edge_command.add_argument("--contract", required=True)
+    edge_command.add_argument("--evidence", required=True)
     args = parser.parse_args()
     try:
         if args.command == "onboard":
@@ -520,7 +834,38 @@ def main() -> int:
             for path in cleanup(args.workspace):
                 print(f"Removed: {path}")
         elif args.command == "init":
-            print(create_record(args.workspace, args.task, args.request, args.repo, args.policy, args.repo_id))
+            print(create_record(args.workspace, args.task, args.request, args.repo, args.policy, args.repo_id, args.profile))
+        elif args.command == "profiles":
+            names = list(PROFILES)
+            custom_path = args.workspace / ".aidlc/profiles.json"
+            if custom_path.exists():
+                names.extend(json.loads(custom_path.read_text(encoding="utf-8")))
+            for name in names:
+                print(f"{name}: {', '.join(profile_stages(args.workspace, name))}")
+        elif args.command == "next":
+            record = load_checked_record(args.record)
+            stage = next_stage(record)
+            print(f"{stage}: {record['stages'][stage]['status']}" if stage else "Task stages complete")
+        elif args.command == "stage":
+            record = transition_stage(args.record, args.stage, args.status, args.repo_id,
+                                      args.evidence, args.reason)
+            print(record["next_action"])
+        elif args.command == "approval":
+            record_approval(args.record, args.checkpoint, args.required == "yes",
+                            args.actor, args.evidence, args.reason)
+            print(f"Recorded {args.checkpoint} decision")
+        elif args.command == "activate":
+            record = activate_stage(args.record, args.stage)
+            print(record["next_action"])
+        elif args.command == "reopen":
+            record = reopen_stage(args.record, args.stage, args.reason)
+            print(record["next_action"])
+        elif args.command == "repo":
+            update_repository(args.record, args.repo_id, args.role, args.change_ref, args.check)
+            print(f"Recorded repository {args.repo_id}")
+        elif args.command == "edge":
+            add_dependency(args.record, args.source, args.target, args.contract, args.evidence)
+            print(f"Recorded dependency {args.source} -> {args.target}")
         else:
             errors = check_record(args.record)
             for error in errors:

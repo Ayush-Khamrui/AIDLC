@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Added lightweight task profiles, including project-defined routes, with stage activation when scope grows.
+- Added validated workflow transitions and a hash-linked audit trail for new task records.
+- Added CLI commands for approvals, repository evidence, and cross-repository dependencies.
+
 ## 0.3.0
 
 - Added repository onboarding from local checkouts or GitHub names, portable workspace manifests, local rebinding, and host-native manager and repository agent profiles.

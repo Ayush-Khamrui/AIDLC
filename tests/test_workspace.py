@@ -25,6 +25,100 @@ def make_repo(path: Path, filename: str = "app.py") -> None:
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_cli_next_and_audited_transition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "service"
+            make_repo(repo)
+            script = str(ROOT / "skills/aidlc-run/scripts/workspace.py")
+            init = subprocess.run(["python3", script, "init", "--workspace", str(repo),
+                                   "--task", "fix", "--profile", "focused", "--request", "Fix output"],
+                                  capture_output=True, text=True, check=True)
+            record_path = Path(init.stdout.strip())
+            next_result = subprocess.run(["python3", script, "next", str(record_path)],
+                                         capture_output=True, text=True, check=True)
+            self.assertEqual(next_result.stdout.strip(), "plan: pending")
+            subprocess.run(["python3", script, "stage", str(record_path), "plan", "in_progress"],
+                           capture_output=True, text=True, check=True)
+            subprocess.run(["python3", script, "check", str(record_path)],
+                           capture_output=True, text=True, check=True)
+            self.assertEqual(len(WORKSPACE.read_audit(record_path)), 2)
+
+    def test_profile_route_transitions_and_audit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "service"
+            make_repo(repo)
+            record_path = WORKSPACE.create_record(repo, "fix-output", "Fix output", profile="focused")
+            record = json.loads(record_path.read_text())
+            repo_id = record["repositories"][0]["id"]
+            self.assertEqual(record["included_stages"], ["plan", "build", "test", "review"])
+            self.assertEqual(record["stages"]["design"]["status"], "not_applicable")
+            with self.assertRaisesRegex(ValueError, "Complete plan"):
+                WORKSPACE.transition_stage(record_path, "build", "in_progress")
+            WORKSPACE.transition_stage(record_path, "plan", "in_progress")
+            WORKSPACE.transition_stage(record_path, "plan", "in_progress", repo_id)
+            WORKSPACE.transition_stage(record_path, "plan", "done", repo_id, "issue/123 acceptance criteria")
+            with self.assertRaisesRegex(ValueError, "Decide whether scope"):
+                WORKSPACE.transition_stage(record_path, "plan", "done", evidence="issue/123 acceptance criteria")
+            WORKSPACE.record_approval(record_path, "scope", False, reason="Solo maintenance fix needs no scope signoff")
+            WORKSPACE.transition_stage(record_path, "plan", "done", evidence="issue/123 acceptance criteria")
+            self.assertEqual(WORKSPACE.next_stage(json.loads(record_path.read_text())), "build")
+            for stage in ("build", "test", "review"):
+                WORKSPACE.transition_stage(record_path, stage, "in_progress")
+                WORKSPACE.transition_stage(record_path, stage, "in_progress", repo_id)
+                WORKSPACE.transition_stage(record_path, stage, "done", repo_id,
+                                           f"checks/{stage}-result")
+                if stage == "review":
+                    WORKSPACE.record_approval(record_path, "pull_request", False,
+                                              reason="Local fix has no independent PR requirement")
+                WORKSPACE.transition_stage(record_path, stage, "done", evidence=f"checks/{stage}-result")
+            self.assertIsNone(WORKSPACE.next_stage(json.loads(record_path.read_text())))
+            with self.assertRaisesRegex(ValueError, "reopen review"):
+                WORKSPACE.update_repository(record_path, repo_id, change_ref="pull/456")
+            WORKSPACE.reopen_stage(record_path, "review", "New code change needs another review")
+            WORKSPACE.update_repository(record_path, repo_id, change_ref="pull/456")
+            self.assertEqual(WORKSPACE.next_stage(json.loads(record_path.read_text())), "review")
+            self.assertEqual(WORKSPACE.check_record(record_path), [])
+            events = WORKSPACE.read_audit(record_path)
+            self.assertEqual(events[0]["action"], "task_created")
+            self.assertEqual(events[-1]["action"], "repository_updated")
+            original = record_path.read_text()
+            record = json.loads(original)
+            record["next_action"] = "Unrecorded edit"
+            record_path.write_text(json.dumps(record))
+            self.assertTrue(any("differs from the last audited state" in error
+                                for error in WORKSPACE.check_record(record_path)))
+            record_path.write_text(original)
+            audit_path = WORKSPACE.audit_path(record_path)
+            audit_path.write_text(audit_path.read_text().replace('"task_created"', '"task_changed"', 1))
+            self.assertTrue(any("Audit event 1 was modified" in error
+                                for error in WORKSPACE.check_record(record_path)))
+
+    def test_custom_profile_activation_and_cross_repo_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "coordination"
+            workspace.mkdir()
+            web, api = root / "web", root / "api"
+            make_repo(web)
+            make_repo(api)
+            WORKSPACE.onboard(workspace, [f"web={web}", f"api={api}"], [], "none")
+            (workspace / ".aidlc/profiles.json").write_text(
+                json.dumps({"contract-change": ["plan", "design", "build", "test", "review"]}))
+            with self.assertRaisesRegex(ValueError, "design impact"):
+                WORKSPACE.create_record(workspace, "bad", "Cross repo", profile="focused")
+            record_path = WORKSPACE.create_record(workspace, "task", "Cross repo",
+                                                  profile="contract-change")
+            WORKSPACE.update_repository(record_path, "api", role="API contract owner",
+                                        change_ref="pull/123")
+            WORKSPACE.add_dependency(record_path, "web", "api", "Checkout request schema",
+                                     "api/openapi.yaml checkout request")
+            self.assertEqual(WORKSPACE.check_record(record_path), [])
+            with self.assertRaisesRegex(ValueError, "cannot be activated: review"):
+                WORKSPACE.activate_stage(record_path, "review")
+            WORKSPACE.activate_stage(record_path, "deploy")
+            self.assertIn("deploy", json.loads(record_path.read_text())["included_stages"])
+            self.assertEqual(WORKSPACE.check_record(record_path), [])
+
     def test_onboard_generates_portable_manifest_and_scoped_agents(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
