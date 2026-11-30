@@ -25,6 +25,106 @@ def make_repo(path: Path, filename: str = "app.py") -> None:
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_changed_repository_cannot_skip_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "service"
+            make_repo(repo)
+            record_path = WORKSPACE.create_record(repo, "change", "Update service", profile="focused")
+            repo_id = json.loads(record_path.read_text())["repositories"][0]["id"]
+            WORKSPACE.update_repository(record_path, repo_id, change_ref="pull/123")
+            record = json.loads(record_path.read_text())
+            record["repositories"][0]["stages"]["review"] = {
+                "status": "not_applicable", "evidence": [], "reason": "We decided to skip review for this change"}
+            record["stages"]["review"] = {
+                "status": "done", "evidence": ["pull/123 review result"], "reason": ""}
+            self.assertTrue(any("Review is required for changed repository" in error
+                                for error in WORKSPACE.validate_record(record)))
+
+    def test_failed_record_replace_can_be_recovered(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "service"
+            make_repo(repo)
+            record_path = WORKSPACE.create_record(repo, "change", "Update service")
+            original_replace = WORKSPACE.os.replace
+
+            def fail_status_replace(source, destination):
+                if Path(destination) == record_path:
+                    raise OSError("simulated replacement failure")
+                return original_replace(source, destination)
+
+            with mock.patch.object(WORKSPACE.os, "replace", side_effect=fail_status_replace):
+                with self.assertRaisesRegex(OSError, "simulated replacement failure"):
+                    WORKSPACE.transition_stage(record_path, "plan", "in_progress")
+            self.assertEqual(json.loads(record_path.read_text())["stages"]["plan"]["status"], "pending")
+            self.assertTrue(WORKSPACE.pending_path(record_path).exists())
+            self.assertTrue(any("recover" in error for error in WORKSPACE.check_record(record_path)))
+            subprocess.run(["python3", str(ROOT / "skills/aidlc-run/scripts/workspace.py"),
+                            "recover", str(record_path)], capture_output=True, text=True, check=True)
+            self.assertFalse(WORKSPACE.pending_path(record_path).exists())
+            self.assertEqual(json.loads(record_path.read_text())["stages"]["plan"]["status"], "in_progress")
+            self.assertEqual(len(WORKSPACE.read_audit(record_path)), 2)
+            self.assertEqual(WORKSPACE.check_record(record_path), [])
+
+    def test_failed_audit_append_can_be_recovered(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "service"
+            make_repo(repo)
+            record_path = WORKSPACE.create_record(repo, "change", "Update service")
+            with mock.patch.object(WORKSPACE, "append_prepared_event", side_effect=OSError("audit unavailable")):
+                with self.assertRaisesRegex(OSError, "audit unavailable"):
+                    WORKSPACE.transition_stage(record_path, "plan", "in_progress")
+            self.assertEqual(len(WORKSPACE.read_audit(record_path)), 1)
+            WORKSPACE.recover_transition(record_path)
+            self.assertEqual(len(WORKSPACE.read_audit(record_path)), 2)
+            self.assertEqual(WORKSPACE.check_record(record_path), [])
+
+    def test_explicit_binding_wins_and_wrong_repository_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "coordination"
+            workspace.mkdir()
+            original = workspace / "service"
+            replacement = Path(directory) / "replacement"
+            wrong = Path(directory) / "wrong"
+            make_repo(original)
+            shutil.copytree(original, replacement)
+            make_repo(wrong, "other.py")
+            WORKSPACE.onboard(workspace, [f"service={original}"], [], "none")
+            record_path = WORKSPACE.create_record(workspace, "task", "Update service")
+            WORKSPACE.bind(workspace, [f"service={replacement}"], [])
+            manifest = json.loads((workspace / ".aidlc/workspace.json").read_text())
+            local = json.loads((workspace / ".aidlc/local.json").read_text())
+            self.assertEqual(WORKSPACE.resolve_path(workspace, manifest["repositories"][0],
+                                                    local, "repositories"), replacement.resolve())
+            self.assertEqual(WORKSPACE.check_record(record_path), [])
+            with self.assertRaisesRegex(ValueError, "wrong identity"):
+                WORKSPACE.bind(workspace, [f"service={wrong}"], [])
+            local["repositories"]["service"] = str(wrong)
+            (workspace / ".aidlc/local.json").write_text(json.dumps(local))
+            self.assertTrue(any("wrong identity" in error for error in WORKSPACE.check_record(record_path)))
+
+    def test_missing_policy_fails_record_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "service"
+            make_repo(repo)
+            policy = Path(directory) / "policy.md"
+            policy.write_text("Team policy")
+            WORKSPACE.onboard(repo, [f"service={repo}"], [f"team={policy}"], "none")
+            record_path = WORKSPACE.create_record(repo, "task", "Update service")
+            self.assertEqual(WORKSPACE.check_record(record_path), [])
+            policy.unlink()
+            self.assertTrue(any("Policy not bound" in error for error in WORKSPACE.check_record(record_path)))
+
+    def test_manager_repository_id_is_reserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "coordination"
+            workspace.mkdir()
+            repo = Path(directory) / "repo"
+            make_repo(repo)
+            with self.assertRaisesRegex(ValueError, "manager"):
+                WORKSPACE.onboard(workspace, [f"manager={repo}"], [], "all")
+            self.assertFalse((workspace / ".aidlc/workspace.json").exists())
+            self.assertFalse((workspace / ".codex/agents/aidlc_manager.toml").exists())
+
     def test_cli_next_and_audited_transition(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / "service"
@@ -65,6 +165,11 @@ class WorkspaceTests(unittest.TestCase):
             for stage in ("build", "test", "review"):
                 WORKSPACE.transition_stage(record_path, stage, "in_progress")
                 WORKSPACE.transition_stage(record_path, stage, "in_progress", repo_id)
+                if stage == "review":
+                    WORKSPACE.update_repository(record_path, repo_id, change_ref="pull/123")
+                    with self.assertRaisesRegex(ValueError, "Review is required for changed repository"):
+                        WORKSPACE.transition_stage(record_path, stage, "not_applicable", repo_id,
+                                                   reason="We decided to skip review for this change")
                 WORKSPACE.transition_stage(record_path, stage, "done", repo_id,
                                            f"checks/{stage}-result")
                 if stage == "review":

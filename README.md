@@ -37,7 +37,7 @@ Connect the coordination repository to a team-controlled remote when teammates n
 
 Run Codex from the coordination workspace and ask it to continue `aidlc-run` for `checkout-update`. The main `aidlc-run` agent coordinates the task; a generated `aidlc_manager` profile is also available for explicit delegation. Onboarding inspects tracked file names, language extensions, build manifests, and existing instruction files. It generates one repository specialist profile per checkout in `.codex/agents/`. Choose `--platform claude` or `copilot` for `.claude/agents/` or `.github/agents/`; `all` creates all formats. These profiles are instructions for host-native agents, not running processes. Delegate bounded independent work when the host supports it; one agent can also work through the repositories sequentially. No generated profile grants filesystem or account access.
 
-The shareable `.aidlc/workspace.json` stores repository IDs and relative paths when checkouts are under the workspace. Machine-specific absolute paths live only in gitignored `.aidlc/local.json`. The task record refers to repository and policy IDs, never checkout paths. On another machine, bind those IDs to its checkouts before resuming:
+The shareable `.aidlc/workspace.json` stores repository IDs and relative paths when checkouts are under the workspace. Machine-specific absolute paths live only in gitignored `.aidlc/local.json`. The task record refers to repository and policy IDs, never checkout paths. An explicit local binding takes precedence over a relative path; `bind` and `check` verify the expected GitHub origin or onboarding commit. `check` also requires each selected policy to be a readable file. On another machine, bind those IDs to its checkouts before resuming:
 
 ```bash
 python3 AIDLC/skills/aidlc-run/scripts/workspace.py bind \
@@ -55,7 +55,7 @@ For a task touching only some onboarded repositories, pass repeated `--repo-id` 
 
 `aidlc-run` selects a profile from the task; the user can name one explicitly. The built-in routes are `focused` (plan, build, test, review), `standard` (adds design), `release` (plan, review, deploy, operate), and `full` (all seven stages). Run `workspace.py profiles` to see them. A multi-repository task must include design impact analysis. Teams can add a custom route with `.aidlc/profiles.json`, for example `{"contract-change":["plan","design","build","test","review"]}`. Stage names must follow lifecycle order, and built-in names cannot be overwritten. An omitted stage can be activated before later work starts.
 
-Each new task has a `status.json` and a small `audit.jsonl` beside it. The CLI records each stage transition, approval decision, repository reference, and dependency edge with a chained hash and the resulting state hash. `check` detects an edited record or broken audit chain; hashes detect local inconsistency, not the real identity of a human approver. The manager should be the only writer of a multi-repository task record.
+Each new task has a `status.json` and a small `audit.jsonl` beside it. The CLI records each stage transition, approval decision, repository reference, and dependency edge with a chained hash and the resulting state hash. `check` detects an edited record or broken audit chain; hashes detect local inconsistency, not the real identity of a human approver. If a save stops between the audit and record writes, `check` reports a pending transition; run `workspace.py recover <record>` to finish it. The manager should be the only writer of a multi-repository task record.
 
 ```bash
 python3 AIDLC/skills/aidlc-run/scripts/workspace.py init --workspace /work/checkout-change --task checkout-update --profile standard --request "Update checkout"
@@ -64,7 +64,7 @@ python3 AIDLC/skills/aidlc-run/scripts/workspace.py stage /work/checkout-change/
 python3 AIDLC/skills/aidlc-run/scripts/workspace.py check /work/checkout-change/.aidlc/tasks/checkout-update/status.json
 ```
 
-Use `stage` to record repository progress with `--repo-id`, then finish the overall stage with `--evidence`. `approval` records a human decision or a reason no approval is required; `repo` and `edge` record cross-repository evidence. `activate` adds a stage omitted by the profile. `reopen` resets a stage and later work when new evidence invalidates them. Run `workspace.py <command> --help` for arguments. Existing version 2 task records remain readable by `check`; new transitions require a version 3 task record.
+Use `stage` to record repository progress with `--repo-id`, then finish the overall stage with `--evidence`. A repository with a change reference must complete review even if other repositories skip it. `approval` records a human decision or a reason no approval is required; `repo` and `edge` record cross-repository evidence. `activate` adds a stage omitted by the profile. `reopen` resets a stage and later work when new evidence invalidates them. Run `workspace.py <command> --help` for arguments. Existing version 2 task records remain readable by `check`; new transitions require a version 3 task record.
 
 | Stage | Agent responsibility | Human checkpoint when required |
 | --- | --- | --- |

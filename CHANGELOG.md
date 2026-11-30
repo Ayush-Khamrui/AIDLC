@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.1
+
+- Required review for each repository with a recorded change, even when overall review is complete.
+- Added recovery for interrupted audit and task-record writes.
+- Made explicit repository bindings authoritative and checked repository identity and policy readability.
+- Reserved the manager profile name during onboarding.
+
 ## 0.4.0
 
 - Added lightweight task profiles, including project-defined routes, with stage activation when scope grows.

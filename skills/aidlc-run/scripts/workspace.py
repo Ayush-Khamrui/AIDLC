@@ -108,10 +108,31 @@ def github_slug(value: str) -> str | None:
     return f"{match.group(1)}/{match.group(2)}".lower() if match else None
 
 
+def origin_slug(path: Path) -> str | None:
+    try:
+        return github_slug(git_output(path, "remote", "get-url", "origin"))
+    except ValueError:
+        return None
+
+
+def repository_identity_error(path: Path, descriptor: dict) -> str | None:
+    expected = descriptor.get("github_repo")
+    if expected:
+        return None if origin_slug(path) == expected else f"GitHub origin does not match {expected}"
+    head = descriptor.get("head")
+    try:
+        git_output(path, "cat-file", "-e", f"{head}^{{commit}}")
+    except ValueError:
+        return "onboarding commit is absent from this checkout"
+    return None
+
+
 def named_repositories(items: list[str], workspace: Path) -> tuple[dict[str, Path], dict[str, str]]:
     paths, sources = {}, {}
     for item in items:
         repo_id, separator, raw_source = item.partition("=")
+        if repo_id == "manager":
+            raise ValueError("Repository ID 'manager' is reserved for the generated manager agent")
         if not separator or not IDENTIFIER.fullmatch(repo_id) or repo_id in paths:
             raise ValueError(f"Use unique repository id=path-or-GitHub-repo: {item}")
         local = Path(raw_source).expanduser()
@@ -195,6 +216,7 @@ def repo_prompt(repo_id: str, languages: list[str], manifests: list[str]) -> str
 
 def agent_files(workspace: Path, platform: str, repositories: list[dict]) -> dict[Path, str]:
     files = {}
+    names = set()
     repo_ids = [repo["id"] for repo in repositories]
     roles = [("manager", "Coordinate the AIDLC task across repositories", manager_prompt(repo_ids))]
     roles += [
@@ -204,6 +226,9 @@ def agent_files(workspace: Path, platform: str, repositories: list[dict]) -> dic
     ]
     for role, description, prompt in roles:
         name = "aidlc_" + role.replace("-", "_")
+        if name in names:
+            raise ValueError(f"Agent profile name collides: {name}")
+        names.add(name)
         if platform in {"codex", "all"}:
             files[workspace / ".codex/agents" / f"{name}.toml"] = (
                 f"name = {json.dumps(name)}\n"
@@ -240,6 +265,10 @@ def audit_path(record_path: Path) -> Path:
     return record_path.parent / "audit.jsonl"
 
 
+def pending_path(record_path: Path) -> Path:
+    return record_path.parent / "pending-transition.json"
+
+
 def read_audit(record_path: Path) -> list[dict]:
     path = audit_path(record_path)
     if not path.exists():
@@ -247,16 +276,27 @@ def read_audit(record_path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def append_audit(record_path: Path, action: str, details: dict, record: dict) -> None:
+def make_audit_event(record_path: Path, action: str, details: dict, record: dict) -> dict:
     events = read_audit(record_path)
     event = {"seq": len(events) + 1, "at": now(), "action": action,
              "details": details, "state_hash": digest(record),
              "previous_hash": events[-1]["hash"] if events else ""}
     event["hash"] = digest(event)
+    return event
+
+
+def append_prepared_event(record_path: Path, event: dict) -> None:
+    events = read_audit(record_path)
+    if event["seq"] != len(events) + 1 or event["previous_hash"] != (events[-1]["hash"] if events else ""):
+        raise ValueError("Audit history changed before this transition could be saved")
     with audit_path(record_path).open("a", encoding="utf-8") as output:
         output.write(json.dumps(event, sort_keys=True) + "\n")
         output.flush()
         os.fsync(output.fileno())
+
+
+def append_audit(record_path: Path, action: str, details: dict, record: dict) -> None:
+    append_prepared_event(record_path, make_audit_event(record_path, action, details, record))
 
 
 def validate_audit(record_path: Path, record: dict) -> list[str]:
@@ -285,6 +325,11 @@ def save_transition(record_path: Path, record: dict, action: str, details: dict)
     errors = validate_record(record)
     if errors:
         raise ValueError("; ".join(errors))
+    pending = pending_path(record_path)
+    if pending.exists():
+        raise ValueError("A transition needs recovery; run workspace.py recover <record>")
+    before_hash = digest(json.loads(record_path.read_text(encoding="utf-8")))
+    event = make_audit_event(record_path, action, details, record)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=record_path.parent,
                                      prefix=".status-", delete=False) as output:
         temporary = Path(output.name)
@@ -293,10 +338,58 @@ def save_transition(record_path: Path, record: dict, action: str, details: dict)
         output.flush()
         os.fsync(output.fileno())
     try:
-        append_audit(record_path, action, details, record)
+        with pending.open("x", encoding="utf-8") as journal:
+            json.dump({"before_hash": before_hash, "after_record": record, "event": event}, journal)
+            journal.flush()
+            os.fsync(journal.fileno())
+        append_prepared_event(record_path, event)
         os.replace(temporary, record_path)
+        pending.unlink()
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def recover_transition(record_path: Path) -> None:
+    pending = pending_path(record_path)
+    if not pending.is_file():
+        raise ValueError("No pending transition to recover")
+    transaction = json.loads(pending.read_text(encoding="utf-8"))
+    event, target = transaction["event"], transaction["after_record"]
+    if event.get("hash") != digest({key: value for key, value in event.items() if key != "hash"}) or (
+        event.get("state_hash") != digest(target)
+    ):
+        raise ValueError("Pending transition is invalid; no files were changed")
+    current_record = json.loads(record_path.read_text(encoding="utf-8"))
+    current_hash = digest(current_record)
+    if current_hash not in {transaction["before_hash"], event["state_hash"]}:
+        raise ValueError("Task record changed since the pending transition; no files were changed")
+    events = read_audit(record_path)
+    if events and events[-1].get("hash") == event["hash"]:
+        if events[-1] != event:
+            raise ValueError("Pending audit event differs from the stored event")
+        audit_errors = validate_audit(record_path, target)
+    else:
+        audit_errors = validate_audit(record_path, current_record)
+    if audit_errors:
+        raise ValueError("Existing audit history is invalid: " + "; ".join(audit_errors))
+    if not events or events[-1].get("hash") != event["hash"]:
+        append_prepared_event(record_path, event)
+    if current_hash != event["state_hash"]:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=record_path.parent,
+                                         prefix=".status-", delete=False) as output:
+            temporary = Path(output.name)
+            json.dump(target, output, indent=2)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        try:
+            os.replace(temporary, record_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    pending.unlink()
+    errors = check_record(record_path)
+    if errors:
+        raise ValueError("Recovery completed, but validation failed: " + "; ".join(errors))
 
 
 def onboard(workspace: Path, repos: list[str], policies: list[str], platform: str = "codex") -> Path:
@@ -315,7 +408,7 @@ def onboard(workspace: Path, repos: list[str], policies: list[str], platform: st
         "schema_version": 1,
         "repositories": [
             {"id": repo_id, "relative_path": relative_or_none(workspace, path),
-             "github_repo": repo_sources.get(repo_id), **scan_repo(path)}
+             "github_repo": repo_sources.get(repo_id) or origin_slug(path), **scan_repo(path)}
             for repo_id, path in repo_paths.items()
         ],
         "policies": [
@@ -384,6 +477,11 @@ def bind(workspace: Path, repos: list[str], policies: list[str]) -> Path:
     known_policies = {policy["id"] for policy in manifest["policies"]}
     if not set(repo_paths) <= known_repos or not set(policy_paths) <= known_policies:
         raise ValueError("Binding contains an ID not present in workspace.json")
+    catalog = {repo["id"]: repo for repo in manifest["repositories"]}
+    for repo_id, path in repo_paths.items():
+        mismatch = repository_identity_error(path, catalog[repo_id])
+        if mismatch:
+            raise ValueError(f"Repository binding has wrong identity: {repo_id}: {mismatch}")
     local_path = workspace / ".aidlc/local.json"
     local = json.loads(local_path.read_text()) if local_path.exists() else {"repositories": {}, "policies": {}}
     local["repositories"].update({key: str(path) for key, path in repo_paths.items()})
@@ -505,6 +603,8 @@ def validate_record(record: dict) -> list[str]:
         if machine_specific_reference(repo.get("change_ref")):
             errors.append(f"Change reference uses a machine-specific path: {repo.get('id')}")
         errors.extend(validate_stages(repo.get("stages", {}), f"repository {repo.get('id')}"))
+        if repo.get("change_ref") and repo.get("stages", {}).get("review", {}).get("status") == "not_applicable":
+            errors.append(f"Review is required for changed repository: {repo.get('id')}")
     for edge in record.get("dependency_edges", []):
         if edge.get("from") not in ids or edge.get("to") not in ids:
             errors.append(f"Unknown repository in dependency edge: {edge}")
@@ -569,18 +669,22 @@ def validate_record(record: dict) -> list[str]:
 
 
 def resolve_path(workspace: Path, descriptor: dict, local: dict, kind: str) -> Path | None:
+    bound = local.get(kind, {}).get(descriptor["id"])
+    if bound:
+        return Path(bound).resolve()
     relative = descriptor.get("relative_path")
     if relative is not None:
         candidate = (workspace / relative).resolve()
         if candidate.exists():
             return candidate
-    bound = local.get(kind, {}).get(descriptor["id"])
-    return Path(bound).resolve() if bound else None
+    return None
 
 
 def check_record(record_path: Path) -> list[str]:
     record = json.loads(record_path.read_text(encoding="utf-8"))
     errors = validate_record(record) + validate_audit(record_path, record)
+    if pending_path(record_path).exists():
+        errors.append("Pending transition needs recovery; run workspace.py recover <record>")
     workspace = record_path.resolve().parents[3]
     manifest = json.loads((workspace / ".aidlc/workspace.json").read_text(encoding="utf-8"))
     local_path = workspace / ".aidlc/local.json"
@@ -595,16 +699,23 @@ def check_record(record_path: Path) -> list[str]:
         else:
             try:
                 path = checked_repo(str(resolve_path(workspace, descriptor, local, "repositories")))
-                expected = descriptor.get("github_repo")
-                if expected and github_slug(git_output(path, "remote", "get-url", "origin")) != expected:
-                    errors.append(f"Repository binding has wrong GitHub origin: {repo['id']}")
+                mismatch = repository_identity_error(path, descriptor)
+                if mismatch:
+                    errors.append(f"Repository binding has wrong identity: {repo['id']}: {mismatch}")
             except ValueError:
                 errors.append(f"Repository binding is not a Git root: {repo['id']}")
     policy_catalog = {policy["id"]: policy for policy in manifest.get("policies", [])}
     for policy_id in record.get("policies", []):
         descriptor = policy_catalog.get(policy_id)
-        if not descriptor or not resolve_path(workspace, descriptor, local, "policies"):
+        path = resolve_path(workspace, descriptor, local, "policies") if descriptor else None
+        if not path or not path.is_file():
             errors.append(f"Policy not bound on this machine: {policy_id}; run workspace.py bind")
+        else:
+            try:
+                with path.open("rb") as policy_file:
+                    policy_file.read(1)
+            except OSError:
+                errors.append(f"Policy is not readable on this machine: {policy_id}")
     return errors
 
 
@@ -787,6 +898,8 @@ def main() -> int:
     init.add_argument("--profile", default="standard", help="Built-in or workspace-defined task profile")
     check = commands.add_parser("check", help="Validate a task record and local bindings")
     check.add_argument("record", type=Path)
+    recover = commands.add_parser("recover", help="Finish an interrupted task record and audit update")
+    recover.add_argument("record", type=Path)
     profiles = commands.add_parser("profiles", help="List task profiles and their stage routes")
     profiles.add_argument("--workspace", type=Path, default=Path.cwd())
     next_command = commands.add_parser("next", help="Show the next active stage")
@@ -846,6 +959,9 @@ def main() -> int:
             record = load_checked_record(args.record)
             stage = next_stage(record)
             print(f"{stage}: {record['stages'][stage]['status']}" if stage else "Task stages complete")
+        elif args.command == "recover":
+            recover_transition(args.record)
+            print(f"Recovered: {args.record}")
         elif args.command == "stage":
             record = transition_stage(args.record, args.stage, args.status, args.repo_id,
                                       args.evidence, args.reason)
