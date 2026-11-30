@@ -2,22 +2,24 @@
 
 AIDLC is a portable set of agent skills for **Plan → Design → Build → Test → Review → Deploy → Operate**. `aidlc-run` coordinates the lifecycle; focused skills cover each stage, code simplification, measured optimization, repository mapping, and onboarding. The workflow uses real test and deployment evidence and preserves human approval checkpoints.
 
+**Use one prompt.** After installing AIDLC, describe the outcome and, for work across repositories, list their checkouts or GitHub names: **“Use aidlc-run to update checkout across `web=/work/web` and `api=your-org/api` end to end.”** AIDLC chooses a focused path for a small fix and a deeper path when interfaces, releases, or multiple repositories require it. You do not need to choose a profile or start several agents yourself. It keeps a task record so another chat can resume. The commands below are for setup and explicit control.
+
 ## Quick start: one repository
 
-Install the skills in a checkout, then ask the agent to use `aidlc-run`:
+Install the skills in a checkout:
 
 ```bash
 git clone https://github.com/Ayush-Khamrui/AIDLC.git
 python3 AIDLC/scripts/install.py --target /path/to/repo --agent codex --instructions
 ```
 
-Choose `codex`, `claude`, or `copilot`; `all` explicitly installs into all three discovery paths. Start a new agent session in the checkout and ask: **“Use aidlc-run to implement [task] end to end.”** For an end-to-end task, `aidlc-run` initializes a `.aidlc/tasks/<task-id>/status.json` record even when only one repository is involved. The record lets another chat resume from observed progress.
+Choose `codex`, `claude`, or `copilot`; `all` explicitly installs into all three discovery paths. Start a new agent session in the checkout and ask: **“Use aidlc-run to implement [task] end to end.”** For an end-to-end task, `aidlc-run` initializes a `.aidlc/tasks/<task-id>/status.json` record even when only one repository is involved. The record lets another chat resume from observed progress. A small fix still gets a record, while unused stages are marked with reasons rather than expanded into unnecessary documents.
 
 For Claude Code, this repository is also a native plugin: `claude --plugin-dir /path/to/AIDLC`. For ChatGPT, use [chatgpt/INSTRUCTIONS.md](chatgpt/INSTRUCTIONS.md) and attach the canonical skill files to a project; a normal chat does not discover repository skills automatically.
 
 ## Quick start: several repositories
 
-Create one coordination workspace and list local checkouts or GitHub `owner/repo` names. GitHub names are cloned under `workspace/repos/<id>` with the authenticated `gh` CLI. Use a team-controlled Git repository for the coordination workspace when several people need to share its manifest and task records. Install AIDLC there once; do not copy all skills into every repository just to coordinate them.
+Create one coordination workspace and list local checkouts or GitHub `owner/repo` names in your prompt. Ask: **“Use aidlc-onboard for `web=/work/web` and `api=your-org/api`, then use aidlc-run for the checkout update.”** The agent runs the setup commands below. GitHub names are cloned under `workspace/repos/<id>` with the authenticated `gh` CLI. Use a team-controlled Git repository for the coordination workspace when several people need to share its manifest and task records. Install AIDLC there once; do not copy all skills into every repository just to coordinate them.
 
 ```bash
 mkdir -p /work/checkout-change
@@ -31,7 +33,7 @@ python3 AIDLC/skills/aidlc-run/scripts/workspace.py init \
   --request "Update checkout across web and API"
 ```
 
-If AIDLC is already available to Codex, you can instead ask: **“Use aidlc-onboard to set up `/work/checkout-change` for `web=/work/web` and `api=your-org/api`, then use aidlc-run for the checkout update.”** The skill runs the same onboarding steps. Connect the coordination repository to a team-controlled remote when teammates need shared task records.
+Connect the coordination repository to a team-controlled remote when teammates need shared task records.
 
 Run Codex from the coordination workspace and ask it to continue `aidlc-run` for `checkout-update`. The main `aidlc-run` agent coordinates the task; a generated `aidlc_manager` profile is also available for explicit delegation. Onboarding inspects tracked file names, language extensions, build manifests, and existing instruction files. It generates one repository specialist profile per checkout in `.codex/agents/`. Choose `--platform claude` or `copilot` for `.claude/agents/` or `.github/agents/`; `all` creates all formats. These profiles are instructions for host-native agents, not running processes. Delegate bounded independent work when the host supports it; one agent can also work through the repositories sequentially. No generated profile grants filesystem or account access.
 
@@ -62,6 +64,8 @@ For a task touching only some onboarded repositories, pass repeated `--repo-id` 
 `workspace.py check` requires evidence for completed stages, a concrete reason for skipped stages, and an explicit decision about each linked approval before its stage is marked done. A required approval needs a named actor, evidence reference, and timestamp. It rejects common placeholders and blocks an overall stage marked done while a repository is incomplete. It cannot authenticate a human decision or prove that an external check passed; use the underlying review, CI, and release systems as sources of truth. Design impact analysis cannot be skipped for a multi-repository task, and review cannot be skipped when a code change is recorded.
 
 The build and test loop stops after two unsuccessful repair cycles for the same failure. `aidlc-simplify` removes unnecessary generated code without sacrificing required behavior. `aidlc-optimize` uses a measured baseline and result for performance work. A graph is a navigation aid, not a substitute for code inspection or tests.
+
+For every code change, `aidlc-run` checks for unnecessary abstractions, options, helpers, and dependencies before finishing. A focused fix can use existing design and tests; a cross-repository interface change needs contract analysis and integration evidence. The workflow scales with the change while keeping the same resumable record and approval rules.
 
 ## Company and project extensions
 
