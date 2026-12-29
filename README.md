@@ -2,6 +2,18 @@
 
 AIDLC helps your AI coding agent take a software change from plan to delivery. It keeps small fixes focused, records progress so you can resume in another chat, and pauses for required approvals.
 
+## What happens when a task is interrupted?
+
+```mermaid
+flowchart LR
+    A[Task] --> B[Select workflow] --> C[Record progress and evidence] --> D[Review]
+    C --> E[Check saved state] --> F[Recover interrupted write] --> C
+```
+
+For a multi-repository change, check each changed repository before closing the task. [Workspace tests](tests/test_workspace.py) exercise skipped reviews, incorrect repository bindings and recovery after failed writes. The saved evidence lets a second engineer inspect which checks ran before resuming work.
+
+Run `python3 -m unittest discover -s tests` from the repository root. The suite covers 22 cases. Before rolling out a shared workflow, try it in a disposable checkout and rehearse recovery after a failed save.
+
 ## Get started
 
 Install AIDLC into your project with Git and Python 3.10+:
